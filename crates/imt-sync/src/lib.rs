@@ -6,6 +6,8 @@ pub mod backfill;
 pub mod engine;
 pub mod error;
 pub mod password;
+pub mod purge;
+pub mod reconcile;
 pub mod snippet;
 pub mod uid_window;
 

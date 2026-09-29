@@ -17,6 +17,10 @@ pub enum NetError {
     #[error("protocol error: {0}")]
     Protocol(String),
 
+    /// UID FETCH returned no data — the UID is not in the selected mailbox.
+    #[error("uid {0} not found")]
+    UidNotFound(u32),
+
     /// TLS handshake or configuration error.
     #[error("tls error: {0}")]
     Tls(String),

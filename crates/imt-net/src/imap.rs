@@ -721,11 +721,54 @@ impl MailBackend for ImapBackend {
 
         let f = fetches
             .first()
-            .ok_or_else(|| NetError::Protocol(format!("uid {} not found", uid)))?;
+            .ok_or(NetError::UidNotFound(uid))?;
         let body_bytes = f
             .body()
             .ok_or_else(|| NetError::Protocol("fetch missing body".into()))?;
         parse_full_body(body_bytes)
+    }
+
+    async fn existing_uids(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+    ) -> Result<std::collections::HashSet<u32>> {
+        use std::collections::HashSet;
+
+        let mut present = HashSet::new();
+        if uids.is_empty() {
+            return Ok(present);
+        }
+
+        let mut guard = self.session.lock().await;
+        let session = guard.as_mut_owned()?;
+
+        session
+            .select(folder)
+            .await
+            .map_err(|e| NetError::Protocol(e.to_string()))?;
+
+        // Keep UID sets short enough for typical IMAP command-line limits.
+        for chunk in uids.chunks(200) {
+            let set = UidRange::Set(chunk.to_vec()).to_imap_set();
+            if set.is_empty() {
+                continue;
+            }
+            let stream = session
+                .uid_fetch(set, "(UID)")
+                .await
+                .map_err(|e| NetError::Protocol(e.to_string()))?;
+            let fetches: Vec<Fetch> = stream
+                .try_collect()
+                .await
+                .map_err(|e| NetError::Protocol(e.to_string()))?;
+            for f in fetches {
+                if let Some(u) = f.uid {
+                    present.insert(u);
+                }
+            }
+        }
+        Ok(present)
     }
 
     async fn set_flags(

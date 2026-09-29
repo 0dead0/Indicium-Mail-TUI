@@ -11,6 +11,13 @@ use sqlx::SqlitePool;
 use crate::repo::{uuid_bytes, uuid_from_slice};
 use crate::{Result, StoreError};
 
+/// Lightweight message table view for vanish reconcile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UidBodyState {
+    pub uid: u32,
+    pub has_body: bool,
+}
+
 /// CRUD operations for messages.
 pub struct MessageRepo<'a>(pub &'a SqlitePool);
 
@@ -148,6 +155,27 @@ impl<'a> MessageRepo<'a> {
             .await?;
         let v: Option<i64> = row.try_get("min_uid")?;
         Ok(v.map(|u| u as u32))
+    }
+
+    /// UID + whether a body is stored, for every local message in a folder.
+    pub async fn list_uid_states(&self, folder_id: FolderId) -> Result<Vec<UidBodyState>> {
+        let folder_bytes = uuid_bytes(&folder_id.0);
+        let rows = sqlx::query(
+            "SELECT uid, has_body FROM messages WHERE folder_id = ?1 ORDER BY uid ASC",
+        )
+        .bind(&folder_bytes)
+        .fetch_all(self.0)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let uid: i64 = row.try_get("uid")?;
+            let has_body: i64 = row.try_get("has_body")?;
+            out.push(UidBodyState {
+                uid: uid as u32,
+                has_body: has_body != 0,
+            });
+        }
+        Ok(out)
     }
 
     /// List messages in a folder, newest first, paged.
@@ -396,6 +424,43 @@ mod has_attachments_tests {
         let got = mrepo.get(m2.id).await.unwrap();
         assert!(got.has_attachments, "body with a part sets the flag");
         assert_eq!(got.body.unwrap().attachments.len(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn list_uid_states_reports_uid_and_has_body() {
+        // Given: two local envelopes, one with a downloaded body
+        let path = tmp_db_path();
+        let db = Db::open(&path).await.unwrap();
+        let acc = account();
+        let fld = folder(acc.id);
+        AccountRepo::new(db.pool()).upsert(&acc).await.unwrap();
+        FolderRepo::new(db.pool()).upsert(&fld).await.unwrap();
+        let mrepo = MessageRepo::new(db.pool());
+        let m1 = envelope(acc.id, fld.id, 18197, false);
+        let m2 = envelope(acc.id, fld.id, 50, false);
+        mrepo.upsert_envelope(&m1).await.unwrap();
+        mrepo.upsert_envelope(&m2).await.unwrap();
+        mrepo
+            .set_body(
+                m2.id,
+                &MessageBody {
+                    text_plain: Some("archived".into()),
+                    text_html: None,
+                    attachments: vec![],
+                },
+            )
+            .await
+            .unwrap();
+
+        // When: listing UID states for the folder
+        let states = mrepo.list_uid_states(fld.id).await.unwrap();
+
+        // Then: both UIDs appear with correct has_body
+        let mut pairs: Vec<(u32, bool)> = states.into_iter().map(|s| (s.uid, s.has_body)).collect();
+        pairs.sort_by_key(|(u, _)| *u);
+        assert_eq!(pairs, vec![(50, true), (18197, false)]);
 
         let _ = std::fs::remove_file(&path);
     }

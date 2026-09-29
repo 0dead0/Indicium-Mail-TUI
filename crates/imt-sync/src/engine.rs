@@ -20,6 +20,8 @@ use crate::account_task::{run as run_account_task, AccountTaskCtx};
 use crate::backfill::seed_backfill_cursor_if_needed;
 use crate::error::{Result, SyncError};
 use crate::password::{delete_all, imap_provider_for, smtp_provider_for, store_password};
+use crate::purge::apply_uid_purge;
+use crate::reconcile::reconcile_vanished_uids;
 use crate::uid_window::{envelope_sync_range, INITIAL_SYNC_UID_WINDOW};
 
 /// OAuth2 code exchange info passed to `add_account` when setting up a new
@@ -152,6 +154,7 @@ impl SyncEngine {
             INITIAL_SYNC_UID_WINDOW,
         ) else {
             let folder_repo = FolderRepo::new(self.db.pool());
+            let folder_path = folder.path.clone();
             let updated = imt_core::Folder {
                 uid_validity: state.uid_validity,
                 uid_next: state.uid_next,
@@ -172,6 +175,15 @@ impl SyncEngine {
                 state.uid_next,
                 needs_full_resync,
                 INITIAL_SYNC_UID_WINDOW,
+            )
+            .await;
+            let _ = reconcile_vanished_uids(
+                &mut backend,
+                &msg_repo,
+                folder_id,
+                &folder_path,
+                acc.keep_on_server,
+                &self.tx,
             )
             .await;
             let _ = self.tx.send(SyncEvent::FolderCountsChanged {
@@ -230,6 +242,7 @@ impl SyncEngine {
         }
 
         let folder_repo = FolderRepo::new(self.db.pool());
+        let folder_path = folder.path.clone();
         let updated = imt_core::Folder {
             uid_validity: state.uid_validity,
             uid_next: state.uid_next,
@@ -249,6 +262,15 @@ impl SyncEngine {
             state.uid_next,
             needs_full_resync,
             INITIAL_SYNC_UID_WINDOW,
+        )
+        .await;
+        let _ = reconcile_vanished_uids(
+            &mut backend,
+            &msg_repo,
+            folder_id,
+            &folder_path,
+            acc.keep_on_server,
+            &self.tx,
         )
         .await;
         let _ = self.tx.send(SyncEvent::FolderCountsChanged {
@@ -275,14 +297,47 @@ impl SyncEngine {
         let provider = imap_provider_for(&acc);
         let mut backend = ImapBackend::new(acc, provider);
         backend.connect().await?;
-        let body = backend.fetch_body(&folder.path, msg.uid.0).await?;
+        let body = match backend.fetch_body(&folder.path, msg.uid.0).await {
+            Ok(body) => body,
+            Err(imt_net::NetError::UidNotFound(_)) => {
+                let local = [imt_store::UidBodyState {
+                    uid: msg.uid.0,
+                    has_body: msg.body.is_some(),
+                }];
+                let server = std::collections::HashSet::new();
+                let purged =
+                    apply_uid_purge(&msg_repo, folder.id, &local, &server, keep_on_server).await?;
+                if purged.contains(&msg.uid.0) {
+                    let _ = self.tx.send(SyncEvent::MessageRemoved {
+                        folder_id: folder.id,
+                        uid: msg.uid,
+                    });
+                    if let Ok((total, unread)) = count_folder(&msg_repo, folder.id).await {
+                        let _ = FolderRepo::new(self.db.pool())
+                            .update_counts(folder.id, total, unread)
+                            .await;
+                        let _ = self.tx.send(SyncEvent::FolderCountsChanged {
+                            folder_id: folder.id,
+                            total,
+                            unread,
+                        });
+                    }
+                }
+                let _ = backend.disconnect().await;
+                return Err(SyncError::Other("Message no longer on server".into()));
+            }
+            Err(e) => {
+                let _ = backend.disconnect().await;
+                return Err(e.into());
+            }
+        };
         msg_repo.set_body(message_id, &body).await?;
         let _ = self.tx.send(SyncEvent::MessageBodyFetched { message_id });
 
         // "Do not leave a copy on the server": now that the full body is stored
         // locally, remove the message from the server. The local copy (with its
-        // body) is kept - neither sync path purges messages that vanish from the
-        // server, so the user still sees it in the TUI.
+        // body) is kept; vanish reconcile skips has_body archives when
+        // keep_on_server is false.
         if !keep_on_server {
             if let Err(e) = backend.delete_uid(&folder.path, msg.uid.0).await {
                 tracing::warn!(

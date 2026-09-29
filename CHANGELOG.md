@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Background UID backfill after the recent-window first sync.** Older envelopes fill in in 500-UID chunks during quiet IDLE without changing the forward `uid_next` cursor. Cursor stored in `folder_backfill` (migration `0007`). Existing folders that already have local UID 1 are marked complete. Gmail All Mail is not auto-backfilled; `\Noselect` folders are never selected.
 
 ### Fixed
+- **Stale envelopes deleted on another client are purged on sync.** Folder sync probes local UIDs with `UID FETCH (UID)` and removes rows missing on the server (sidebar/list update via `MessageRemoved`). Opening a vanished message drops the row and shows “Message no longer on server”. Exception: `keep_on_server=false` local archives that already have a body.
 - **UID backfill no longer fires “New mail” toasts** for historical unread envelopes; list still refreshes. UIDVALIDITY changes reseed `backfill_low`. Empty local folders are no longer marked backfill-complete.
 
 ## [0.3.0] - 2026-06-23

@@ -154,6 +154,13 @@ pub trait MailBackend: Send {
     /// Fetch and parse the full body of a single message.
     async fn fetch_body(&mut self, folder: &str, uid: u32) -> Result<MessageBody>;
 
+    /// Which of `uids` still exist in `folder` (UID-only FETCH; missing UIDs omitted).
+    async fn existing_uids(
+        &mut self,
+        folder: &str,
+        uids: &[u32],
+    ) -> Result<std::collections::HashSet<u32>>;
+
     /// Add and remove flags atomically on a single UID.
     async fn set_flags(
         &mut self,

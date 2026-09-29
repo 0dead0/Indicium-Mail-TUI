@@ -20,6 +20,7 @@ use crate::backfill::{
     may_backfill_in_phase, pick_backfill_folder, seed_backfill_cursor_if_needed, SyncPhase,
 };
 use crate::password::{ensure_fresh_tokens, imap_provider_for};
+use crate::reconcile::reconcile_vanished_uids;
 use crate::snippet::make_snippet;
 use crate::uid_window::{backfill_chunk, envelope_sync_range, INITIAL_SYNC_UID_WINDOW};
 
@@ -372,6 +373,15 @@ async fn sync_one_folder<B: MailBackend>(
             INITIAL_SYNC_UID_WINDOW,
         )
         .await;
+        let _ = reconcile_vanished_uids(
+            backend,
+            &msg_repo,
+            folder.id,
+            &folder.path,
+            ctx.account.keep_on_server,
+            &ctx.tx,
+        )
+        .await;
         let _ = ctx.tx.send(SyncEvent::FolderCountsChanged {
             folder_id: folder.id,
             total: state.exists,
@@ -456,6 +466,15 @@ async fn sync_one_folder<B: MailBackend>(
         state.uid_next,
         needs_full_resync,
         INITIAL_SYNC_UID_WINDOW,
+    )
+    .await;
+    let _ = reconcile_vanished_uids(
+        backend,
+        &msg_repo,
+        folder.id,
+        &folder.path,
+        ctx.account.keep_on_server,
+        &ctx.tx,
     )
     .await;
     let _ = ctx.tx.send(SyncEvent::FolderCountsChanged {

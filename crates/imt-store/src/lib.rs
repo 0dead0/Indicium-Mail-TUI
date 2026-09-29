@@ -8,7 +8,7 @@ pub use db::Db;
 pub use repo::accounts::AccountRepo;
 pub use repo::drafts::DraftRepo;
 pub use repo::folders::FolderRepo;
-pub use repo::messages::MessageRepo;
+pub use repo::messages::{MessageRepo, UidBodyState};
 pub use repo::search::SearchRepo;
 
 use thiserror::Error;
