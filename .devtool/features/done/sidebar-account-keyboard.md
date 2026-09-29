@@ -1,13 +1,13 @@
 ---
 id: "sidebar-account-keyboard"
-status: "ops"
+status: "done"
 priority: "medium"
 assignee: null
 epic: null
 dueDate: null
 created: "2026-09-27T18:19:00.000Z"
-modified: "2026-09-29T08:55:30.430Z"
-completedAt: null
+modified: "2026-09-29T15:24:31.743Z"
+completedAt: "2026-09-29T15:24:31.743Z"
 labels: []
 order: "a0"
 ---

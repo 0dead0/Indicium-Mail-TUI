@@ -1,13 +1,13 @@
 ---
 id: "sync-refresh-current-folder"
-status: "ops"
+status: "done"
 priority: "high"
 assignee: null
 epic: null
 dueDate: null
 created: "2026-09-29T14:08:00.000Z"
-modified: "2026-09-29T14:30:58.586Z"
-completedAt: null
+modified: "2026-09-29T15:24:31.743Z"
+completedAt: "2026-09-29T15:24:31.743Z"
 labels: ["sync", "gmail", "performance"]
 order: "Zy"
 ---

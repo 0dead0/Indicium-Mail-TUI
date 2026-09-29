@@ -1,13 +1,13 @@
 ---
 id: "skip-noselect-folders"
-status: "ops"
+status: "done"
 priority: "medium"
 assignee: null
 epic: null
 dueDate: null
 created: "2026-09-29T08:31:00.000Z"
-modified: "2026-09-29T11:10:32.772Z"
-completedAt: null
+modified: "2026-09-29T15:24:31.743Z"
+completedAt: "2026-09-29T15:24:31.743Z"
 labels: ["gmail", "sync", "imap"]
 order: "a2"
 ---

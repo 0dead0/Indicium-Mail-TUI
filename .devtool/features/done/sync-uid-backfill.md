@@ -1,13 +1,13 @@
 ---
 id: "sync-uid-backfill"
-status: "ops"
+status: "done"
 priority: "medium"
 assignee: null
 epic: null
 dueDate: null
 created: "2026-09-29T11:24:00.000Z"
-modified: "2026-09-29T12:28:00.601Z"
-completedAt: null
+modified: "2026-09-29T15:24:31.743Z"
+completedAt: "2026-09-29T15:24:31.743Z"
 labels: ["sync", "gmail", "performance"]
 order: "Zz"
 ---

@@ -1,13 +1,13 @@
 ---
 id: "sync-recent-uid-window"
-status: "ops"
+status: "done"
 priority: "high"
 assignee: null
 epic: null
 dueDate: null
 created: "2026-09-29T08:35:00.000Z"
-modified: "2026-09-29T11:10:35.779Z"
-completedAt: null
+modified: "2026-09-29T15:24:31.743Z"
+completedAt: "2026-09-29T15:24:31.743Z"
 labels: ["sync", "gmail", "performance"]
 order: "a3"
 ---
