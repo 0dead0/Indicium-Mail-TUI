@@ -93,6 +93,9 @@ impl Message {
     pub fn is_flagged(&self) -> bool {
         self.flags.contains(&Flag::Flagged)
     }
+    pub fn is_spam(&self) -> bool {
+        self.flags.contains(&Flag::spam())
+    }
     pub fn is_answered(&self) -> bool {
         self.flags.contains(&Flag::Answered)
     }

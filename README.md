@@ -37,7 +37,7 @@ A keyboard-driven terminal email client built in Rust. Reads and sends mail over
 - IMAP implicit TLS, STARTTLS, and plain; SMTP with the same three modes
 - Compose, reply, reply-all, and forward with quoted bodies and correct threading headers (`In-Reply-To`, `References`)
 - Full-text search across all cached messages via SQLite FTS5
-- Move to folder, delete to Trash, flag, mark read/unread
+- Move to folder, delete to Trash, mark as spam (`S`), flag, mark read/unread
 - AI reply drafting in compose (`Ctrl-G`) via a local Claude / Gemini / Codex CLI - generates from the thread, or expands the notes you typed; `Ctrl-T` adds an instruction/context prompt first. Files the model generates (txt/csv/xlsx/pdf/images/zip, ...) are auto-attached to the draft
 
 **Reading**
@@ -59,7 +59,7 @@ A keyboard-driven terminal email client built in Rust. Reads and sends mail over
 
 **AI agent integration**
 - MCP server (`imt mcp`) - expose your inbox as tools to any MCP-compatible AI agent
-- 11 tools covering the full read/write lifecycle: list accounts/folders/messages, search, read, send, reply, mark read, flag, move, delete (send/reply accept file attachments)
+- 12 tools covering the full read/write lifecycle: list accounts/folders/messages, search, read, send, reply, mark read, flag, mark as spam, move, delete (send/reply accept file attachments)
 - One-line Claude Desktop config; works with any MCP client
 
 **Other**
@@ -127,7 +127,8 @@ Global flags: `--db <path>`, `--config <path>`, `--log-file <path>`.
 | `r` / `R` | reply / reply-all |
 | `f` | forward |
 | `t` | view conversation thread |
-| `s` | toggle flag |
+| `s` | toggle flag (star) |
+| `S` | mark as spam (`$Junk` + move to Trash) |
 | `u` | toggle read/unread |
 | `m` | account manager |
 | `F10` | open the menu bar (arrows/Tab to move, Enter to run, Esc to exit) |
@@ -253,6 +254,7 @@ Restart Claude Desktop - the mail tools appear automatically.
 | `toggle_flag` | Star / unstar a message |
 | `move_message` | Move to another folder |
 | `delete_message` | Move to Trash |
+| `mark_as_spam` | Set `$Junk` and move to Trash |
 
 See [MCP_DOCUMENTATION.md](MCP_DOCUMENTATION.md) for the full protocol reference, parameter schemas, and example agent workflows.
 

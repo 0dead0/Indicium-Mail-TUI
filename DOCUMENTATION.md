@@ -109,6 +109,7 @@ Binary, integration layer.
 - Message bodies live in a sibling `Arc<Mutex<lru::LruCache<MessageId, MessageBody>>>` capped at 1000 entries - prevents unbounded memory growth on long sessions.
 - `SyncDataSource` implements `DataSource` against the snapshot for reads and a `Command` channel for writes. Optimistic snapshot mutations (move, toggle flag) only run *after* the engine command is successfully enqueued, so a closed channel never leaves the UI in an inconsistent state.
 - `delete_message` returns an explicit error when no Trash folder is configured rather than silently dropping the local row.
+- `mark_as_spam` sets `$Junk` (`Flag::spam()`) then moves to Trash; TUI binds `S` (Shift+S). Errors like delete when Trash is missing.
 - `command_worker` consumes `Command`s and dispatches to `SyncEngine`. `Command::AddAccount` carries an optional `OAuthExchange`; when present, the worker passes it to `engine.add_account()` for async token exchange.
 - Account workers spawn in parallel at startup via `futures::future::join_all` (both `run_tui` and `run_mcp`).
 - CLI subcommands handle account management without launching the TUI. `--imap-tls` / `--smtp-tls` reject invalid values at parse time (clap `value_parser`).

@@ -1345,6 +1345,7 @@ impl App {
             KeyAction::Forward => self.start_forward(),
             KeyAction::Delete => self.delete_current(),
             KeyAction::EmptyTrash => self.empty_trash_current(),
+            KeyAction::MarkAsSpam => self.mark_as_spam_current(),
             KeyAction::ToggleFlag => self.toggle_flag(),
             KeyAction::MarkRead => self.mark_read(),
             KeyAction::Search => {
@@ -2807,6 +2808,19 @@ impl App {
         }
     }
 
+    fn mark_as_spam_current(&mut self) {
+        let id = match self.current_message() {
+            Some(m) => m.id,
+            None => return,
+        };
+        match self.data.mark_as_spam(id) {
+            Ok(()) => {
+                self.set_status("Marked as spam → Trash");
+                self.refresh_messages();
+            }
+            Err(e) => self.set_status(format!("Mark as spam failed: {e}")),
+        }
+    }
 
     fn empty_trash_current(&mut self) {
         let folder = match self.current_folder() {

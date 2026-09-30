@@ -103,6 +103,7 @@ async fn dispatch_tool(
         "toggle_flag" => tools::flags::toggle_flag(ctx, args).await,
         "move_message" => tools::move_::move_message(ctx, args).await,
         "delete_message" => tools::move_::delete_message(ctx, args).await,
+        "mark_as_spam" => tools::move_::mark_as_spam(ctx, args).await,
         _ => Err(anyhow::anyhow!("unknown tool: {name}")),
     }
 }

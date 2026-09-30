@@ -60,6 +60,21 @@ impl SyncDataSource {
             in_flight_bodies: Arc::new(Mutex::new(HashSet::new())),
         }
     }
+
+    fn trash_for(&self, message: MessageId) -> anyhow::Result<FolderId> {
+        self.snapshot
+            .read(|s| {
+                s.messages_by_folder
+                    .iter()
+                    .find(|(_, msgs)| msgs.iter().any(|m| m.id == message))
+                    .and_then(|(_fid, msgs)| msgs.iter().find(|m| m.id == message).map(|m| m.account_id))
+                    .and_then(|aid| s.folders_by_account.get(&aid))
+                    .and_then(|fs| fs.iter().find(|f| f.role == FolderRole::Trash).map(|f| f.id))
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("No Trash folder configured - cannot delete. Move to a folder instead.")
+            })
+    }
 }
 
 impl DataSource for SyncDataSource {
@@ -206,17 +221,28 @@ impl DataSource for SyncDataSource {
     }
 
     fn delete_message(&self, message: MessageId) -> anyhow::Result<()> {
-        let trash_id = self.snapshot.read(|s| {
-            s.messages_by_folder.iter()
-                .find(|(_, msgs)| msgs.iter().any(|m| m.id == message))
-                .and_then(|(_fid, msgs)| msgs.iter().find(|m| m.id == message).map(|m| m.account_id))
-                .and_then(|aid| s.folders_by_account.get(&aid))
-                .and_then(|fs| fs.iter().find(|f| f.role == imt_core::FolderRole::Trash).map(|f| f.id))
+        let dest = self.trash_for(message)?;
+        self.move_message(message, dest)
+    }
+
+    fn mark_as_spam(&self, message: MessageId) -> anyhow::Result<()> {
+        let trash_id = self.trash_for(message)?;
+        self.snapshot.write(|s| {
+            for msgs in s.messages_by_folder.values_mut() {
+                if let Some(m) = msgs.iter_mut().find(|m| m.id == message) {
+                    if !m.is_spam() {
+                        m.flags.push(Flag::spam());
+                    }
+                    break;
+                }
+            }
         });
-        if let Some(dest) = trash_id {
-            return self.move_message(message, dest);
-        }
-        Err(anyhow::anyhow!("No Trash folder configured - cannot delete. Move to a folder instead."))
+        let _ = self.commands.send(Command::SetFlag {
+            message_id: message,
+            flag: Flag::spam(),
+            add: true,
+        });
+        self.move_message(message, trash_id)
     }
 
     fn search(&self, query: &str) -> Vec<MessageId> {

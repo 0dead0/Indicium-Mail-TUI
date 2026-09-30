@@ -4,7 +4,7 @@ use anyhow::Context;
 use serde_json::Value;
 use uuid::Uuid;
 
-use imt_core::{FolderId, FolderRole, MessageId};
+use imt_core::{Flag, FolderId, FolderRole, MessageId};
 use imt_store::{FolderRepo, MessageRepo};
 
 use crate::protocol::tool_ok;
@@ -54,4 +54,30 @@ pub async fn delete_message(ctx: &McpContext, params: Value) -> anyhow::Result<V
             "No Trash folder found - message kept on server",
         )),
     }
+}
+
+/// Mark a message as spam: set `$Junk` and move to Trash (MVP).
+pub async fn mark_as_spam(ctx: &McpContext, params: Value) -> anyhow::Result<Value> {
+    let id_str = params["message_id"]
+        .as_str()
+        .context("message_id required")?;
+    let uuid = Uuid::parse_str(id_str).context("invalid UUID")?;
+    let message_id = MessageId(uuid);
+
+    let pool = ctx.db.pool();
+    let msg = MessageRepo::new(pool).get(message_id).await?;
+    let folders = FolderRepo::new(pool).list_by_account(msg.account_id).await?;
+    let trash = folders
+        .iter()
+        .find(|f| f.role == FolderRole::Trash)
+        .ok_or_else(|| {
+            anyhow::anyhow!("No Trash folder configured - cannot delete. Move to a folder instead.")
+        })?;
+
+    ctx.engine
+        .set_flag(message_id, Flag::spam(), true)
+        .await?;
+    ctx.engine.move_message(message_id, trash.id).await?;
+
+    Ok(tool_ok("Marked as spam and moved to Trash"))
 }

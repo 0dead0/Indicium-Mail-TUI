@@ -52,6 +52,7 @@ Restart the host; the mail tools appear automatically. (You can also run
 | `reply` | Reply / reply-all to a message (correct threading headers). Pass `attachments` (a list of local file paths) to attach files you generated. |
 | `mark_read` | Mark read / unread. |
 | `toggle_flag` | Star / unstar. |
+| `mark_as_spam` | Set `$Junk` and move to Trash. |
 | `move_message` | Move to another folder. |
 | `delete_message` | Move to Trash. |
 

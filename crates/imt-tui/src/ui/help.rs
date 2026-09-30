@@ -42,6 +42,7 @@ pub fn render(f: &mut Frame, full: Rect) {
         ("a", "attachments (reader focus)"),
         ("u", "toggle read / unread"),
         ("s", "★ mark / unmark important"),
+        ("S", "mark as spam (flag + move to Trash)"),
         ("v", "move to folder"),
         ("d", "delete (moves to Trash)"),
         ("E", "empty Trash (only in Trash folder)"),

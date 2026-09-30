@@ -158,6 +158,7 @@ pub enum KeyAction {
     Forward,
     Delete,
     EmptyTrash,
+    MarkAsSpam,
     ToggleFlag,
     MarkRead,
     Search,
@@ -304,6 +305,7 @@ fn map_normal(focus: Focus, key: KeyEvent) -> Option<KeyAction> {
         KeyCode::Char('f') => Some(KeyAction::Forward),
         KeyCode::Char('d') => Some(KeyAction::Delete),
         KeyCode::Char('E') => Some(KeyAction::EmptyTrash),
+        KeyCode::Char('S') => Some(KeyAction::MarkAsSpam),
         KeyCode::Char('s') => Some(KeyAction::ToggleFlag),
         KeyCode::Char('u') => Some(KeyAction::ToggleRead),
         KeyCode::Char('/') => Some(KeyAction::Search),
@@ -412,5 +414,37 @@ fn map_onboarding(key: KeyEvent) -> Option<KeyAction> {
         KeyCode::Left => Some(KeyAction::OnboardingCycleLeft),
         KeyCode::Right => Some(KeyAction::OnboardingCycleRight),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn shift_s_maps_to_mark_as_spam() {
+        // Given: main mail view keymap
+        // When: `S` is pressed
+        // Then: MarkAsSpam action is produced
+        assert_eq!(
+            map_key(Focus::MessageList, Mode::Normal, key('S')),
+            Some(KeyAction::MarkAsSpam)
+        );
+    }
+
+    #[test]
+    fn lowercase_s_still_toggles_star() {
+        // Given: main mail view keymap
+        // When: `s` is pressed
+        // Then: ToggleFlag (star) is produced, not MarkAsSpam
+        assert_eq!(
+            map_key(Focus::MessageList, Mode::Normal, key('s')),
+            Some(KeyAction::ToggleFlag)
+        );
     }
 }

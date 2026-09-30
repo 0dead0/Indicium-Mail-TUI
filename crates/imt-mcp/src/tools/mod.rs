@@ -224,6 +224,20 @@ pub fn all_tools() -> Vec<serde_json::Value> {
             }
         }),
         serde_json::json!({
+            "name": "mark_as_spam",
+            "description": "Mark a message as spam ($Junk flag) and move it to Trash.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": {
+                        "type": "string",
+                        "description": "The UUID of the message to mark as spam."
+                    }
+                },
+                "required": ["message_id"]
+            }
+        }),
+        serde_json::json!({
             "name": "sync_folder",
             "description": "Trigger an explicit one-shot IMAP sync for a specific folder.",
             "inputSchema": {

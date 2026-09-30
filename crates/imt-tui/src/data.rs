@@ -59,6 +59,10 @@ pub trait DataSource: Send + Sync {
     fn delete_message(&self, _message: MessageId) -> anyhow::Result<()> {
         Ok(())
     }
+    /// Mark a message as spam: set the spam flag and move to Trash (MVP).
+    fn mark_as_spam(&self, _message: MessageId) -> anyhow::Result<()> {
+        anyhow::bail!("mark_as_spam not supported by this data source")
+    }
     /// Permanently delete every message in `folder` (intended for Trash).
     /// Default: no-op.
     fn empty_trash(&self, _folder: FolderId) -> anyhow::Result<()> {
@@ -109,6 +113,27 @@ impl InMemoryDataSource {
     /// Drain recorded `refresh` invocations (test helper).
     pub fn take_refreshes(&self) -> Vec<(Option<AccountId>, Option<FolderId>)> {
         std::mem::take(&mut *self.refreshes.lock().unwrap())
+    }
+
+    /// Resolve Trash for the account that owns `message`.
+    fn trash_for(&self, message: MessageId) -> anyhow::Result<FolderId> {
+        let store = self.inner.lock().unwrap();
+        let acc = store
+            .messages
+            .values()
+            .flatten()
+            .find(|m| m.id == message)
+            .map(|m| m.account_id)
+            .or_else(|| store.accounts.first().map(|a| a.id));
+        acc.and_then(|aid| {
+            store
+                .folders
+                .get(&aid)
+                .and_then(|fs| fs.iter().find(|f| f.role == FolderRole::Trash).map(|f| f.id))
+        })
+        .ok_or_else(|| {
+            anyhow::anyhow!("No Trash folder configured - cannot delete. Move to a folder instead.")
+        })
     }
 
     /// Set `uid_next` on a folder (test helper for stale / fresh scenarios).
@@ -252,21 +277,24 @@ impl DataSource for InMemoryDataSource {
     }
 
     fn delete_message(&self, message: MessageId) -> anyhow::Result<()> {
-        let trash_id: Option<FolderId> = {
-            let store = self.inner.lock().unwrap();
-            let acc = store.accounts.first().map(|a| a.id);
-            acc.and_then(|aid| store.folders.get(&aid)
-                .and_then(|fs| fs.iter().find(|f| f.role == FolderRole::Trash).map(|f| f.id)))
-        };
-        if let Some(dest) = trash_id {
-            self.move_message(message, dest)
-        } else {
+        let trash_id = self.trash_for(message)?;
+        self.move_message(message, trash_id)
+    }
+
+    fn mark_as_spam(&self, message: MessageId) -> anyhow::Result<()> {
+        let trash_id = self.trash_for(message)?;
+        {
             let mut store = self.inner.lock().unwrap();
             for msgs in store.messages.values_mut() {
-                msgs.retain(|m| m.id != message);
+                if let Some(m) = msgs.iter_mut().find(|m| m.id == message) {
+                    if !m.is_spam() {
+                        m.flags.push(Flag::spam());
+                    }
+                    break;
+                }
             }
-            Ok(())
         }
+        self.move_message(message, trash_id)
     }
 
     fn empty_trash(&self, folder: FolderId) -> anyhow::Result<()> {
@@ -595,5 +623,101 @@ pub fn empty_draft(account_id: AccountId, from: Address) -> Draft {
         attachments: Vec::new(),
         created_at: now,
         updated_at: now,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn given_sample_inbox_message() -> (InMemoryDataSource, MessageId, FolderId) {
+        let ds = InMemoryDataSource::sample();
+        let acc = ds.accounts()[0].id;
+        let inbox = ds
+            .folders(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .expect("inbox")
+            .id;
+        let trash = ds
+            .folders(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Trash)
+            .expect("trash")
+            .id;
+        let msg_id = ds.messages(inbox)[0].id;
+        (ds, msg_id, trash)
+    }
+
+    #[test]
+    fn mark_as_spam_sets_spam_flag_and_moves_to_trash() {
+        // Given: a selected inbox message and a Trash folder
+        let (ds, msg_id, trash) = given_sample_inbox_message();
+
+        // When: mark as spam runs
+        ds.mark_as_spam(msg_id).expect("mark as spam");
+
+        // Then: the message has the spam flag and lives in Trash
+        let in_trash = ds
+            .messages(trash)
+            .into_iter()
+            .find(|m| m.id == msg_id)
+            .expect("message in trash");
+        assert!(in_trash.is_spam());
+    }
+
+    #[test]
+    fn mark_as_spam_spam_flag_is_not_star() {
+        // Given: a message marked as spam
+        let (ds, msg_id, trash) = given_sample_inbox_message();
+        let inbox = ds
+            .folders(ds.accounts()[0].id)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+        let was_flagged = ds
+            .messages(inbox)
+            .into_iter()
+            .find(|m| m.id == msg_id)
+            .unwrap()
+            .is_flagged();
+        ds.mark_as_spam(msg_id).unwrap();
+
+        // When: its flags are read
+        let m = ds.messages(trash).into_iter().find(|m| m.id == msg_id).unwrap();
+
+        // Then: spam is set and `\Flagged` is unchanged (not implied)
+        assert!(m.is_spam());
+        assert_eq!(m.is_flagged(), was_flagged);
+    }
+
+    #[test]
+    fn mark_as_spam_without_trash_errors_like_delete() {
+        // Given: an account with no Trash folder
+        let ds = InMemoryDataSource::sample();
+        let acc = ds.accounts()[0].id;
+        let inbox = ds
+            .folders(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+        let msg_id = ds.messages(inbox)[0].id;
+        {
+            let mut store = ds.inner.lock().unwrap();
+            if let Some(fs) = store.folders.get_mut(&acc) {
+                fs.retain(|f| f.role != FolderRole::Trash);
+            }
+        }
+
+        // When: mark as spam runs
+        let err = ds.mark_as_spam(msg_id).expect_err("should fail without trash");
+
+        // Then: an explicit error is returned and the message is not dropped silently
+        assert!(err.to_string().contains("No Trash"));
+        let still = ds.messages(inbox).into_iter().find(|m| m.id == msg_id);
+        assert!(still.is_some());
+        assert!(!still.unwrap().is_spam());
     }
 }

@@ -224,6 +224,20 @@ Move a message to Trash. Returns an error if no Trash folder is configured for t
 
 ---
 
+### `mark_as_spam`
+Mark a message as spam: set the `$Junk` flag and move it to Trash (MVP; destination may change later).
+
+**Parameters:**
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `message_id` | string (UUID) | yes | Message to mark as spam |
+
+**Returns:** `"Marked as spam and moved to Trash"` on success.
+
+**Errors:** Same as `delete_message` when no Trash folder is configured.
+
+---
+
 ## Example agent workflow
 
 ```
