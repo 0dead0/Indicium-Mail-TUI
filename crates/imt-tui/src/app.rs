@@ -471,6 +471,9 @@ pub struct App {
     /// Number of messages in the current message's thread (>=1); drives the
     /// reader's thread hint. 0 = not computed / no message.
     pub current_thread_count: usize,
+    /// When set, open the selected folder once `ticks` reaches this value
+    /// (sidebar navigation debounce).
+    folder_open_after_tick: Option<u64>,
 }
 
 /// What a sidebar row points at, for mouse hit-testing.
@@ -527,6 +530,8 @@ impl Default for AccountsState {
 
 const STATUS_TTL_TICKS: u64 = 48; // ~12 seconds at 250ms tick
 const READ_DELAY_TICKS: u64 = 12; // 3 seconds at 250ms tick
+/// Delay before opening the highlighted sidebar folder (~250ms at 250ms tick).
+const FOLDER_OPEN_DEBOUNCE_TICKS: u64 = 1;
 
 /// Attachment viewer modal state.
 pub enum AttachmentViewMode {
@@ -774,6 +779,7 @@ impl App {
             pane_drag: None,
             thread_state: None,
             current_thread_count: 0,
+            folder_open_after_tick: None,
         };
         app.refresh_messages();
         if app.accounts.is_empty() {
@@ -971,6 +977,7 @@ impl App {
 
     /// After the user selects a folder: request sync if stale, then load envelopes.
     fn open_selected_folder(&mut self) {
+        self.folder_open_after_tick = None;
         if let Some(folder) = self.current_folder() {
             if folder.is_stale() {
                 let account = folder.account_id;
@@ -979,6 +986,22 @@ impl App {
             }
         }
         self.refresh_messages();
+    }
+
+    /// Schedule opening the highlighted folder after a short pause (skimming).
+    fn schedule_open_selected_folder(&mut self) {
+        self.folder_open_after_tick =
+            Some(self.ticks.saturating_add(FOLDER_OPEN_DEBOUNCE_TICKS));
+    }
+
+    /// Open a pending debounced folder selection once the pause has elapsed.
+    fn maybe_open_pending_folder(&mut self) {
+        let Some(deadline) = self.folder_open_after_tick else {
+            return;
+        };
+        if self.ticks >= deadline {
+            self.open_selected_folder();
+        }
     }
 
     fn refresh_body(&mut self) {
@@ -994,6 +1017,7 @@ impl App {
     /// background sync events become visible without manual interaction.
     pub fn tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
+        self.maybe_open_pending_folder();
         self.backend_status = self.data.status();
         self.poll_ai_reply();
         // Drain one notification per tick and surface it as a toast.
@@ -2419,7 +2443,12 @@ impl App {
             return;
         }
         self.focus = match self.focus {
-            Focus::Sidebar => Focus::MessageList,
+            Focus::Sidebar => {
+                if !self.sidebar_on_account {
+                    self.open_selected_folder();
+                }
+                Focus::MessageList
+            }
             Focus::MessageList => Focus::Reader,
             Focus::Reader => Focus::Sidebar,
         };
@@ -2482,6 +2511,9 @@ impl App {
                             return;
                         }
                     }
+                }
+                if !self.sidebar_on_account {
+                    self.open_selected_folder();
                 }
                 self.focus = Focus::MessageList;
             }
@@ -2620,17 +2652,17 @@ impl App {
             if prev.expanded && !prev.folders.is_empty() {
                 self.sidebar_on_account = false;
                 self.sidebar_folder_idx = prev.folders.len() - 1;
-                self.open_selected_folder();
+                self.schedule_open_selected_folder();
             } else {
                 // Previous account header: align list with that account's first folder.
                 self.sidebar_folder_idx = 0;
-                self.open_selected_folder();
+                self.schedule_open_selected_folder();
             }
             return;
         }
         if self.sidebar_folder_idx > 0 {
             self.sidebar_folder_idx -= 1;
-            self.open_selected_folder();
+            self.schedule_open_selected_folder();
         } else {
             self.sidebar_on_account = true;
         }
@@ -2651,12 +2683,12 @@ impl App {
             if expanded && folders_len > 0 {
                 self.sidebar_on_account = false;
                 self.sidebar_folder_idx = 0;
-                self.open_selected_folder();
+                self.schedule_open_selected_folder();
             } else if self.sidebar_account_idx + 1 < self.accounts.len() {
                 self.sidebar_account_idx += 1;
                 self.sidebar_on_account = true;
                 self.sidebar_folder_idx = 0;
-                self.open_selected_folder();
+                self.schedule_open_selected_folder();
             }
             return;
         }
@@ -2667,12 +2699,12 @@ impl App {
             .unwrap_or(0);
         if self.sidebar_folder_idx + 1 < folders_len {
             self.sidebar_folder_idx += 1;
-            self.open_selected_folder();
+            self.schedule_open_selected_folder();
         } else if self.sidebar_account_idx + 1 < self.accounts.len() {
             self.sidebar_account_idx += 1;
             self.sidebar_on_account = true;
             self.sidebar_folder_idx = 0;
-            self.open_selected_folder();
+            self.schedule_open_selected_folder();
         }
     }
 
@@ -2721,7 +2753,7 @@ impl App {
         let new = ((self.sidebar_account_idx as i32 + delta).rem_euclid(n as i32)) as usize;
         self.sidebar_account_idx = new;
         self.sidebar_folder_idx = 0;
-        self.open_selected_folder();
+        self.schedule_open_selected_folder();
     }
 
     fn open_message(&mut self) {
@@ -2737,6 +2769,7 @@ impl App {
             if self.sidebar_on_account {
                 self.toggle_account_expanded();
             } else {
+                self.open_selected_folder();
                 self.focus = Focus::MessageList;
             }
             return;
@@ -2773,6 +2806,7 @@ impl App {
             Err(e) => self.set_status(format!("Delete failed: {e}")),
         }
     }
+
 
     fn empty_trash_current(&mut self) {
         let folder = match self.current_folder() {
@@ -3004,7 +3038,6 @@ mod mouse_tests {
         // Above the inner area there is nothing.
         assert!(a.sidebar_target_at(0).is_none());
     }
-
 
     #[test]
     fn scrolled_sidebar_first_visible_row_maps_to_offset_target() {
@@ -3287,9 +3320,12 @@ mod sidebar_nav_tests {
         // When: j moves to the next account header
         a.dispatch(KeyAction::Down);
 
-        // Then: cursor is on Work header and list matches current_folder (not stale Personal)
+        // Then: cursor is on Work header and, after debounce, list matches current_folder
         assert_eq!(a.sidebar_account_idx, 1);
         assert!(a.sidebar_on_account);
+        for _ in 0..=FOLDER_OPEN_DEBOUNCE_TICKS {
+            a.tick();
+        }
         let folder_id = a.current_folder().expect("folder under new account").id;
         let expected: Vec<_> = a.data.messages(folder_id).into_iter().map(|m| m.id).collect();
         let actual: Vec<_> = a.messages.iter().map(|m| m.id).collect();
@@ -3395,5 +3431,181 @@ mod auto_refresh_current_folder_tests {
             ds.take_refreshes(),
             vec![(Some(acc_id), Some(folder_id))]
         );
+    }
+}
+
+#[cfg(test)]
+mod folder_open_debounce_tests {
+    use super::*;
+    use crate::data::InMemoryDataSource;
+    use imt_core::{FolderId, FolderRole, MessageId};
+    use std::sync::Arc;
+
+    fn sample_app() -> App {
+        App::new(Arc::new(InMemoryDataSource::sample()))
+    }
+
+    fn sidebar_on_inbox(a: &mut App) {
+        a.focus = Focus::Sidebar;
+        a.sidebar_account_idx = 0;
+        a.sidebar_on_account = false;
+        a.sidebar_folder_idx = 0;
+        a.refresh_messages();
+    }
+
+    fn folder_idx(a: &App, role: FolderRole) -> usize {
+        a.accounts[0]
+            .folders
+            .iter()
+            .position(|f| f.role == role)
+            .unwrap_or_else(|| panic!("folder {role:?}"))
+    }
+
+    fn move_sidebar_to(a: &mut App, folder_idx: usize) {
+        while a.sidebar_folder_idx < folder_idx {
+            a.dispatch(KeyAction::Down);
+        }
+    }
+
+    fn await_folder_open_debounce(a: &mut App) {
+        for _ in 0..=FOLDER_OPEN_DEBOUNCE_TICKS {
+            a.tick();
+        }
+    }
+
+    fn message_ids(msgs: &[imt_core::Message]) -> Vec<MessageId> {
+        msgs.iter().map(|m| m.id).collect()
+    }
+
+    fn data_message_ids(a: &App, folder: FolderId) -> Vec<MessageId> {
+        a.data.messages(folder).into_iter().map(|m| m.id).collect()
+    }
+
+    #[test]
+    fn rapid_sidebar_moves_do_not_open_intermediate_folders() {
+        // Given: sidebar focus with several folders under one account
+        let mut a = sample_app();
+        sidebar_on_inbox(&mut a);
+        let inbox_ids = message_ids(&a.messages);
+        assert!(!inbox_ids.is_empty());
+
+        // When: ↑/↓ rapidly lands on a later folder before debounce elapses
+        a.dispatch(KeyAction::Down);
+        a.dispatch(KeyAction::Down);
+
+        // Then: message list still shows the folder that was open before the burst
+        assert_eq!(message_ids(&a.messages), inbox_ids);
+        assert!(a.sidebar_folder_idx > 0, "cursor must have moved");
+    }
+
+    #[test]
+    fn settle_after_sidebar_burst_opens_final_folder() {
+        // Given: sidebar focus after a rapid ↑/↓ burst ending on Folder B (empty Sent)
+        let mut a = sample_app();
+        sidebar_on_inbox(&mut a);
+        assert!(!a.messages.is_empty());
+        let sent_idx = folder_idx(&a, FolderRole::Sent);
+        move_sidebar_to(&mut a, sent_idx);
+        assert_eq!(a.sidebar_folder_idx, sent_idx);
+        assert!(!a.messages.is_empty(), "still showing prior folder before settle");
+
+        // When: debounce elapses with no further move
+        await_folder_open_debounce(&mut a);
+
+        // Then: message list shows Folder B
+        let sent_id = a.accounts[0].folders[sent_idx].id;
+        assert_eq!(message_ids(&a.messages), data_message_ids(&a, sent_id));
+    }
+
+    #[test]
+    fn rapid_moves_do_not_sync_intermediate_stale_folders() {
+        // Given: several stale folders in the sidebar
+        let ds = InMemoryDataSource::sample();
+        let acc = ds.accounts()[0].id;
+        let folders = ds.folders(acc);
+        let archive = folders.iter().find(|f| f.role == FolderRole::Archive).unwrap().id;
+        let sent = folders.iter().find(|f| f.role == FolderRole::Sent).unwrap().id;
+        ds.set_folder_uid_next(archive, 0);
+        ds.set_folder_uid_next(sent, 0);
+        let mut a = App::new(Arc::new(ds.clone()));
+        sidebar_on_inbox(&mut a);
+        let _ = ds.take_refreshes();
+        let sent_idx = a.accounts[0].folders.iter().position(|f| f.id == sent).unwrap();
+
+        // When: ↑/↓ rapidly passes them and stops on one stale folder, then debounce elapses
+        move_sidebar_to(&mut a, sent_idx);
+        assert!(ds.take_refreshes().is_empty(), "no sync during the burst");
+        await_folder_open_debounce(&mut a);
+
+        // Then: only that final folder gets a sync request
+        assert_eq!(ds.take_refreshes(), vec![(Some(acc), Some(sent))]);
+    }
+
+    #[test]
+    fn click_opens_folder_immediately() {
+        // Given: sidebar with another folder not currently open
+        use ratatui::layout::Rect;
+        let mut a = sample_app();
+        a.ui_sidebar = Rect {
+            x: 0,
+            y: 0,
+            width: 24,
+            height: 20,
+        };
+        a.sidebar_folder_idx = 0;
+        a.refresh_messages();
+        assert!(!a.messages.is_empty());
+        let sent_idx = folder_idx(&a, FolderRole::Sent);
+        // Account header at row 1; folders start at row 2.
+        let sent_row = 2 + sent_idx as u16;
+
+        // When: that folder is clicked
+        a.mouse_click(1, sent_row);
+
+        // Then: its message list is loaded without waiting for debounce
+        let sent_id = a.accounts[0].folders[sent_idx].id;
+        assert_eq!(message_ids(&a.messages), data_message_ids(&a, sent_id));
+        assert!(a.folder_open_after_tick.is_none());
+    }
+
+    #[test]
+    fn enter_opens_pending_folder_immediately() {
+        // Given: sidebar on Sent with a pending debounced open
+        let mut a = sample_app();
+        sidebar_on_inbox(&mut a);
+        let sent_idx = folder_idx(&a, FolderRole::Sent);
+        move_sidebar_to(&mut a, sent_idx);
+        assert!(a.folder_open_after_tick.is_some());
+        assert!(!a.messages.is_empty(), "still prior folder until commit");
+
+        // When: Enter focuses the message list
+        a.dispatch(KeyAction::OpenMessage);
+
+        // Then: open runs immediately (no debounce wait)
+        assert_eq!(a.focus, Focus::MessageList);
+        let sent_id = a.accounts[0].folders[sent_idx].id;
+        assert_eq!(message_ids(&a.messages), data_message_ids(&a, sent_id));
+        assert!(a.folder_open_after_tick.is_none());
+    }
+
+    #[test]
+    fn settle_on_fresh_folder_loads_without_sync() {
+        // Given: a non-stale folder and a pending debounced open for it
+        let ds = InMemoryDataSource::sample();
+        let mut a = App::new(Arc::new(ds.clone()));
+        sidebar_on_inbox(&mut a);
+        let sent_idx = folder_idx(&a, FolderRole::Sent);
+        let sent_id = a.accounts[0].folders[sent_idx].id;
+        assert!(!a.accounts[0].folders[sent_idx].is_stale());
+        move_sidebar_to(&mut a, sent_idx);
+        let _ = ds.take_refreshes();
+        assert!(a.folder_open_after_tick.is_some());
+
+        // When: debounce elapses
+        await_folder_open_debounce(&mut a);
+
+        // Then: messages load and no sync is requested
+        assert_eq!(message_ids(&a.messages), data_message_ids(&a, sent_id));
+        assert!(ds.take_refreshes().is_empty());
     }
 }
