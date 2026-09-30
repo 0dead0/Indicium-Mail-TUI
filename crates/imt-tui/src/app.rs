@@ -398,6 +398,8 @@ pub struct App {
     pub message_idx: usize,
     /// First visible message index in the list pane (Ratatui table offset).
     pub list_offset: usize,
+    /// First visible account/folder row index in the sidebar (Ratatui list offset).
+    pub sidebar_offset: usize,
     pub current_body: Option<MessageBody>,
     pub reader_scroll: u16,
     pub status: String,
@@ -732,6 +734,7 @@ impl App {
             messages: Vec::new(),
             message_idx: 0,
             list_offset: 0,
+            sidebar_offset: 0,
             current_body: None,
             reader_scroll: 0,
             status: String::new(),
@@ -1631,24 +1634,31 @@ impl App {
     }
 
     /// Map a screen row in the sidebar to an account header or a folder,
-    /// mirroring the sidebar renderer's line order.
+    /// mirroring the sidebar renderer's line order and scroll offset.
     fn sidebar_target_at(&self, row: u16) -> Option<SidebarTarget> {
         let inner_top = self.ui_sidebar.y + 1; // inside the top border
         if row < inner_top {
             return None;
         }
+        let mut visible_idx = 0usize;
         let mut r = inner_top;
         for (ai, av) in self.accounts.iter().enumerate() {
-            if row == r {
-                return Some(SidebarTarget::Account(ai));
+            if visible_idx >= self.sidebar_offset {
+                if row == r {
+                    return Some(SidebarTarget::Account(ai));
+                }
+                r += 1;
             }
-            r += 1;
+            visible_idx += 1;
             if av.expanded {
                 for fi in 0..av.folders.len() {
-                    if row == r {
-                        return Some(SidebarTarget::Folder(ai, fi));
+                    if visible_idx >= self.sidebar_offset {
+                        if row == r {
+                            return Some(SidebarTarget::Folder(ai, fi));
+                        }
+                        r += 1;
                     }
-                    r += 1;
+                    visible_idx += 1;
                 }
             }
         }
@@ -2993,6 +3003,36 @@ mod mouse_tests {
         assert!(matches!(a.sidebar_target_at(7), Some(SidebarTarget::Account(1))));
         // Above the inner area there is nothing.
         assert!(a.sidebar_target_at(0).is_none());
+    }
+
+
+    #[test]
+    fn scrolled_sidebar_first_visible_row_maps_to_offset_target() {
+        // Given: sidebar with sidebar_offset past 0
+        let mut a = app();
+        a.ui_sidebar = Rect { x: 0, y: 0, width: 24, height: 20 };
+        // Flat rows: Acc0, F0..F4, Acc1, ... — offset 3 → first visible is Folder(0, 2)
+        a.sidebar_offset = 3;
+
+        // When: sidebar_target_at is asked for the first inner row
+        let hit = a.sidebar_target_at(1);
+
+        // Then: it returns the target at that offset (not always Account(0))
+        assert!(matches!(hit, Some(SidebarTarget::Folder(0, 2))));
+    }
+
+    #[test]
+    fn scrolled_sidebar_border_row_still_maps_to_nothing() {
+        // Given: sidebar with a non-zero scroll offset
+        let mut a = app();
+        a.ui_sidebar = Rect { x: 0, y: 0, width: 24, height: 20 };
+        a.sidebar_offset = 3;
+
+        // When: sidebar_target_at is asked for the top border row
+        let hit = a.sidebar_target_at(0);
+
+        // Then: it returns None
+        assert!(hit.is_none());
     }
 
     #[test]

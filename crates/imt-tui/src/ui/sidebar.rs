@@ -3,15 +3,36 @@
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, List, ListItem};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState};
 use ratatui::Frame;
 
 use crate::app::App;
 use crate::keymap::Focus;
 use crate::theme;
 
+/// Flat visible-row index for the current sidebar cursor (account header or folder).
+fn selected_row(app: &App) -> Option<usize> {
+    let mut row = 0usize;
+    for (ai, av) in app.accounts.iter().enumerate() {
+        if ai == app.sidebar_account_idx && app.sidebar_on_account {
+            return Some(row);
+        }
+        row += 1;
+        if av.expanded {
+            for fi in 0..av.folders.len() {
+                if ai == app.sidebar_account_idx && !app.sidebar_on_account && fi == app.sidebar_folder_idx
+                {
+                    return Some(row);
+                }
+                row += 1;
+            }
+        }
+    }
+    None
+}
+
 /// Render the sidebar pane.
-pub fn render(f: &mut Frame, area: Rect, app: &App) {
+pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.focus == Focus::Sidebar;
     let block = Block::default()
         .borders(Borders::ALL)
@@ -20,22 +41,17 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         .title(Span::styled(" Accounts ", theme::accent()));
 
     let mut items: Vec<ListItem> = Vec::new();
-    for (ai, av) in app.accounts.iter().enumerate() {
-        let is_acc_sel = ai == app.sidebar_account_idx;
+    for av in app.accounts.iter() {
         let arrow = if av.expanded { "v" } else { ">" };
-        let mut acc_line = Line::from(vec![
+        let acc_line = Line::from(vec![
             Span::styled(format!(" {} ", arrow), theme::muted()),
             Span::styled(av.account.display_name.clone(), theme::accent()),
             Span::styled(format!("  {}", av.account.address.email), theme::muted()),
         ]);
-        if is_acc_sel && app.sidebar_on_account {
-            acc_line = acc_line.patch_style(theme::selected());
-        }
         items.push(ListItem::new(acc_line));
 
         if av.expanded {
-            for (fi, folder) in av.folders.iter().enumerate() {
-                let selected = is_acc_sel && !app.sidebar_on_account && fi == app.sidebar_folder_idx;
+            for folder in av.folders.iter() {
                 let loaded = app.data.messages(folder.id);
                 // Use live count when messages have been loaded into the snapshot.
                 // Only fall back to the server-reported count when the snapshot
@@ -57,17 +73,26 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                     spans.push(Span::raw(" "));
                     spans.push(Span::styled(format!("({})", unread), theme::accent()));
                 }
-                let mut line = Line::from(spans);
-                if selected {
-                    line = line.patch_style(theme::selected());
-                }
-                items.push(ListItem::new(line));
+                items.push(ListItem::new(Line::from(spans)));
             }
         }
     }
 
+    if items.is_empty() {
+        app.sidebar_offset = 0;
+        f.render_widget(List::new(items).block(block).style(Style::default()), area);
+        return;
+    }
+
     let list = List::new(items)
         .block(block)
-        .style(Style::default());
-    f.render_widget(list, area);
+        .style(Style::default())
+        .highlight_style(theme::selected())
+        .highlight_symbol("");
+
+    let mut state = ListState::default();
+    *state.offset_mut() = app.sidebar_offset;
+    state.select(selected_row(app));
+    f.render_stateful_widget(list, area, &mut state);
+    app.sidebar_offset = state.offset();
 }
