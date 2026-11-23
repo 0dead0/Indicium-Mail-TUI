@@ -61,7 +61,13 @@ impl SyncDataSource {
         }
     }
 
-    fn trash_for(&self, message: MessageId) -> anyhow::Result<FolderId> {
+    fn folder_role_for(&self, message: MessageId, role: FolderRole) -> anyhow::Result<FolderId> {
+        let label = match role {
+            FolderRole::Trash => "Trash",
+            FolderRole::Junk => "Junk",
+            FolderRole::Inbox => "Inbox",
+            _ => "folder",
+        };
         self.snapshot
             .read(|s| {
                 s.messages_by_folder
@@ -69,11 +75,17 @@ impl SyncDataSource {
                     .find(|(_, msgs)| msgs.iter().any(|m| m.id == message))
                     .and_then(|(_fid, msgs)| msgs.iter().find(|m| m.id == message).map(|m| m.account_id))
                     .and_then(|aid| s.folders_by_account.get(&aid))
-                    .and_then(|fs| fs.iter().find(|f| f.role == FolderRole::Trash).map(|f| f.id))
+                    .and_then(|fs| fs.iter().find(|f| f.role == role).map(|f| f.id))
             })
             .ok_or_else(|| {
-                anyhow::anyhow!("No Trash folder configured - cannot delete. Move to a folder instead.")
+                anyhow::anyhow!(
+                    "No {label} folder configured - cannot complete action. Move to a folder instead."
+                )
             })
+    }
+
+    fn trash_for(&self, message: MessageId) -> anyhow::Result<FolderId> {
+        self.folder_role_for(message, FolderRole::Trash)
     }
 }
 
@@ -226,7 +238,7 @@ impl DataSource for SyncDataSource {
     }
 
     fn mark_as_spam(&self, message: MessageId) -> anyhow::Result<()> {
-        let trash_id = self.trash_for(message)?;
+        let junk_id = self.folder_role_for(message, FolderRole::Junk)?;
         self.snapshot.write(|s| {
             for msgs in s.messages_by_folder.values_mut() {
                 if let Some(m) = msgs.iter_mut().find(|m| m.id == message) {
@@ -242,25 +254,51 @@ impl DataSource for SyncDataSource {
             flag: Flag::spam(),
             add: true,
         });
-        self.move_message(message, trash_id)
+        self.move_message(message, junk_id)
+    }
+
+    fn mark_as_not_spam(&self, message: MessageId) -> anyhow::Result<()> {
+        let inbox_id = self.folder_role_for(message, FolderRole::Inbox)?;
+        self.snapshot.write(|s| {
+            for msgs in s.messages_by_folder.values_mut() {
+                if let Some(m) = msgs.iter_mut().find(|m| m.id == message) {
+                    m.flags.retain(|f| f != &Flag::spam());
+                    break;
+                }
+            }
+        });
+        let _ = self.commands.send(Command::SetFlag {
+            message_id: message,
+            flag: Flag::spam(),
+            add: false,
+        });
+        self.move_message(message, inbox_id)
     }
 
     fn search(&self, query: &str) -> Vec<MessageId> {
-        let q = query.to_lowercase();
-        if q.is_empty() {
+        let parsed = imt_core::parse_search_query(query);
+        if parsed.text.is_empty() && parsed.after.is_none() && parsed.before.is_none() {
             return Vec::new();
         }
+        let text = parsed.text.to_lowercase();
         self.snapshot.read(|s| {
             let mut out = Vec::new();
             for msgs in s.messages_by_folder.values() {
                 for m in msgs {
+                    if !imt_core::matches_date_bounds(m.internal_date, parsed.after, parsed.before) {
+                        continue;
+                    }
+                    if text.is_empty() {
+                        out.push(m.id);
+                        continue;
+                    }
                     let hay = format!(
                         "{} {} {}",
                         m.headers.subject,
                         m.headers.from.iter().map(|a| a.format()).collect::<Vec<_>>().join(" "),
                         m.snippet
                     );
-                    if hay.to_lowercase().contains(&q) {
+                    if hay.to_lowercase().contains(&text) {
                         out.push(m.id);
                     }
                 }

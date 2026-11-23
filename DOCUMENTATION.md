@@ -43,7 +43,7 @@ SQLite persistence layer (sqlx + migrations).
 
 - WAL journal mode, foreign keys on, 5s busy timeout
 - Tables: `accounts`, `folders`, `messages`, `threads`, `drafts`, `folder_attachment_scan`, `folder_backfill` + FTS5 `messages_fts`
-- Repos: `AccountRepo`, `FolderRepo`, `MessageRepo`, `DraftRepo`, `SearchRepo`
+- Repos: `AccountRepo`, `FolderRepo`, `MessageRepo`, `DraftRepo`, `SearchRepo` (FTS5 + `after:`/`before:` via `imt_core::parse_search_query`)
 - Migrations (applied in lexical order, recorded idempotently): `idx_messages_folder_date` on `(folder_id, internal_date DESC)` + FTS5 triggers (0001-0003), `messages.has_attachments` column (0004), `folder_attachment_scan` table tracking the one-time per-folder attachment rescan (0005), `accounts.keep_on_server` column defaulting to 1 (0006), `folder_backfill` backward UID cursor with seed for folders whose local `MIN(uid) <= 1` (0007)
 - `secrets` module: file storage at `~/.local/share/indicium-mail-tui/secrets/<id>:<kind>` (0600). Set `IMT_USE_KEYRING=1` to route through the OS keyring instead. Keys stored per account: `imap_password`, `smtp_password`, `oauth_access_token`, `oauth_access_expiry`, `oauth_refresh_token`, `oauth_client_secret`.
 
