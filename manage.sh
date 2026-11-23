@@ -56,6 +56,7 @@ ensure_openssl_env() {
 
 cmd_build() {
     need_cargo
+    ensure_openssl_env
     echo "Building debug..."
     "$CARGO" build
     echo "Binary: target/debug/imt"
@@ -63,6 +64,7 @@ cmd_build() {
 
 cmd_release() {
     need_cargo
+    ensure_openssl_env
     echo "Building release..."
     "$CARGO" build --release
     echo "Binary: ${BINARY}"
@@ -76,6 +78,7 @@ cmd_run() {
 
 cmd_dev() {
     need_cargo
+    ensure_openssl_env
     echo "Building debug..."
     "$CARGO" build
     echo ""

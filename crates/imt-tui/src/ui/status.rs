@@ -31,7 +31,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         Mode::Normal => "[↑↓] move  [←→] pane  [Enter] open  [Tab] pane  │  [c] compose  [r] reply  [a] attachments  │  [/] search  [F10] menu  [?] help  [q] quit",
         Mode::Menu => "[←→ / Tab] menus  [↑↓] open / select  [Enter] run  [Esc] exit",
         Mode::Compose => "[Tab] next  [Ctrl+G] AI reply  [Ctrl+S] send  [Ctrl+D] save  [Esc] cancel",
-        Mode::Search => "[/] search  [Enter] jump  [Esc] cancel",
+        Mode::Search => "[/] filter list  [Enter] keep filter  [Esc] clear",
         Mode::Help => "[Esc] close",
         Mode::Onboarding => "[Tab] next  [Shift-Tab] prev  [Ctrl+S] save  [Esc] cancel  [←/→] cycle",
         Mode::Settings => "[Tab] next  [Space] toggle  [←/→] cycle  [Ctrl+S] save  [Esc] cancel",

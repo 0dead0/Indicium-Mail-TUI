@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Background UID backfill after the recent-window first sync.** Older envelopes fill in in 500-UID chunks during quiet IDLE without changing the forward `uid_next` cursor. Cursor stored in `folder_backfill` (migration `0007`). Existing folders that already have local UID 1 are marked complete. Gmail All Mail is not auto-backfilled; `\Noselect` folders are never selected.
 
 ### Changed
+- **`/` search filters the message list** to matching messages in the current folder. `j`/`k` move only among hits. Enter keeps the filter; Esc clears it and restores the full list.
 - **Auto-refresh and SyncAll no longer poll every folder.** Auto-refresh syncs only the **current** folder. `SyncAccount` / `SyncAll` skip `\Noselect` / bare `[Gmail]` and Gmail All Mail (open that folder to sync it on demand). Avoids Gmail-scale freezes from a 60s full-tree poll.
 - **Folder LIST prunes leftover DB rows** (e.g. bare `[Gmail]`) that are no longer listed or are non-selectable, so they leave the sidebar.
 

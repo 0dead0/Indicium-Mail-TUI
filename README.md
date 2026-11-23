@@ -139,7 +139,7 @@ Global flags: `--db <path>`, `--config <path>`, `--log-file <path>`.
 | `a` | attachment viewer (reader pane) |
 | `A` | add account (onboarding modal) |
 | `F5` / `Ctrl-R` | refresh / resync current folder |
-| `/` | search |
+| `/` | search (filters the message list; Enter keeps filter, Esc clears) |
 | `i` | info |
 | `?` | help overlay |
 | `q` | quit |

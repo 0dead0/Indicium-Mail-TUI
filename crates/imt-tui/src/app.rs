@@ -394,7 +394,10 @@ pub struct App {
     pub sidebar_folder_idx: usize,
     /// When true, the sidebar highlight is on the account header (not a folder).
     pub sidebar_on_account: bool,
+    /// Messages shown in the list (may be search-filtered).
     pub messages: Vec<Message>,
+    /// Full current-folder messages (unfiltered).
+    pub all_messages: Vec<Message>,
     pub message_idx: usize,
     /// First visible message index in the list pane (Ratatui table offset).
     pub list_offset: usize,
@@ -737,6 +740,7 @@ impl App {
             sidebar_folder_idx: initial_folder_idx,
             sidebar_on_account: false,
             messages: Vec::new(),
+            all_messages: Vec::new(),
             message_idx: 0,
             list_offset: 0,
             sidebar_offset: 0,
@@ -962,9 +966,28 @@ impl App {
     pub fn refresh_messages(&mut self) {
         if let Some(f) = self.current_folder() {
             let id = f.id;
-            self.messages = self.data.messages(id);
+            self.all_messages = self.data.messages(id);
         } else {
-            self.messages.clear();
+            self.all_messages.clear();
+        }
+        self.apply_message_filter();
+    }
+
+    /// Apply the active search query to `all_messages` → `messages`.
+    /// Empty query shows the full folder list.
+    fn apply_message_filter(&mut self) {
+        let q = self.search_input.value();
+        if q.is_empty() {
+            self.search_results.clear();
+            self.messages = self.all_messages.clone();
+        } else {
+            self.search_results = self.data.search(q).into_iter().collect();
+            self.messages = self
+                .all_messages
+                .iter()
+                .filter(|m| self.search_results.contains(&m.id))
+                .cloned()
+                .collect();
         }
         if self.message_idx >= self.messages.len() {
             self.message_idx = self.messages.len().saturating_sub(1);
@@ -1081,18 +1104,19 @@ impl App {
 
         if let Some(folder_id) = self.current_folder().map(|f| f.id) {
             let new_msgs = self.data.messages(folder_id);
-            let len_changed = new_msgs.len() != self.messages.len();
+            let len_changed = new_msgs.len() != self.all_messages.len();
             let head_changed = !len_changed
-                && new_msgs.first().map(|m| m.id) != self.messages.first().map(|m| m.id);
+                && new_msgs.first().map(|m| m.id) != self.all_messages.first().map(|m| m.id);
             let flags_changed = !len_changed
                 && !head_changed
                 && new_msgs
                     .iter()
-                    .zip(self.messages.iter())
+                    .zip(self.all_messages.iter())
                     .any(|(a, b)| a.flags != b.flags);
             if len_changed || head_changed || flags_changed {
                 let selected_id = self.current_message().map(|m| m.id);
-                self.messages = new_msgs;
+                self.all_messages = new_msgs;
+                self.apply_message_filter();
                 self.message_idx = selected_id
                     .and_then(|id| self.messages.iter().position(|m| m.id == id))
                     .unwrap_or(0);
@@ -1313,10 +1337,15 @@ impl App {
     }
 
     fn run_search(&mut self) {
-        let q = self.search_input.value().to_string();
-        self.search_results = self.data.search(&q).into_iter().collect();
-        let n = self.search_results.len();
-        let msg = if n == 0 { "No matches".to_string() } else { format!("{} match{}", n, if n == 1 { "" } else { "es" }) };
+        self.apply_message_filter();
+        let n = self.messages.len();
+        let msg = if self.search_input.value().is_empty() {
+            "Search".to_string()
+        } else if n == 0 {
+            "No matches".to_string()
+        } else {
+            format!("{} match{}", n, if n == 1 { "" } else { "es" })
+        };
         self.set_status(msg);
     }
 
@@ -1352,6 +1381,7 @@ impl App {
                 self.mode = Mode::Search;
                 self.search_input = Input::default();
                 self.search_results.clear();
+                self.apply_message_filter();
                 self.status = "Search".into();
             }
             KeyAction::GotoFolder => {}
@@ -2759,11 +2789,12 @@ impl App {
 
     fn open_message(&mut self) {
         if self.mode == Mode::Search {
-            if let Some(first) = self.messages.iter().position(|m| self.search_results.contains(&m.id)) {
-                self.message_idx = first;
+            // Keep the filtered list; leave search editing mode.
+            self.mode = Mode::Normal;
+            if self.current_message().is_some() {
+                self.focus = Focus::MessageList;
                 self.refresh_body();
             }
-            self.mode = Mode::Normal;
             return;
         }
         if self.focus == Focus::Sidebar {
@@ -2788,6 +2819,14 @@ impl App {
     }
 
     fn back_to_list(&mut self) {
+        if self.mode == Mode::Search {
+            self.search_input = Input::default();
+            self.search_results.clear();
+            self.apply_message_filter();
+            self.mode = Mode::Normal;
+            self.clear_status();
+            return;
+        }
         match self.focus {
             Focus::Reader => self.focus = Focus::MessageList,
             _ => {}
@@ -3621,5 +3660,149 @@ mod folder_open_debounce_tests {
         // Then: messages load and no sync is requested
         assert_eq!(message_ids(&a.messages), data_message_ids(&a, sent_id));
         assert!(ds.take_refreshes().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod search_list_filter_tests {
+    use super::*;
+    use crate::data::InMemoryDataSource;
+    use crate::keymap::{Focus, KeyAction, Mode};
+    use std::sync::Arc;
+    use tui_input::Input;
+
+    fn app() -> App {
+        App::new(Arc::new(InMemoryDataSource::sample()))
+    }
+
+    fn activate_search(a: &mut App, query: &str) {
+        a.dispatch(KeyAction::Search);
+        a.search_input = Input::new(query.to_string());
+        a.run_search();
+    }
+
+    #[test]
+    fn search_filters_list_to_matches_only() {
+        // Given: a folder with some messages matching a query and some that do not
+        let mut a = app();
+        let full_len = a.messages.len();
+        assert!(full_len > 1, "sample inbox needs multiple messages");
+        let needle = a.messages[0].headers.subject.clone();
+        assert!(
+            a.messages.iter().any(|m| m.headers.subject != needle),
+            "need at least one non-matching subject"
+        );
+
+        // When: the user runs / search with that query
+        activate_search(&mut a, &needle);
+
+        // Then: the message list shows only the matching messages
+        assert!(!a.messages.is_empty());
+        assert!(a.messages.len() < full_len);
+        assert!(a.messages.iter().all(|m| {
+            format!(
+                "{} {} {}",
+                m.headers.subject,
+                m.headers
+                    .from
+                    .iter()
+                    .map(|x| x.format())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                m.snippet
+            )
+            .to_lowercase()
+            .contains(&needle.to_lowercase())
+        }));
+    }
+
+    #[test]
+    fn jk_moves_only_among_filtered_rows() {
+        // Given: an active search with at least two matching messages in the list
+        let mut a = app();
+        a.focus = Focus::MessageList;
+        // "a" matches many sample subjects/snippets
+        activate_search(&mut a, "a");
+        assert!(a.messages.len() >= 2, "need at least two filtered hits");
+        let filtered_len = a.messages.len();
+        a.message_idx = 0;
+
+        // When: the user presses j then k
+        a.dispatch(KeyAction::Down);
+        assert_eq!(a.message_idx, 1);
+        a.dispatch(KeyAction::Up);
+
+        // Then: selection moves only among the visible matching rows
+        assert_eq!(a.message_idx, 0);
+        assert_eq!(a.messages.len(), filtered_len);
+        a.message_idx = filtered_len - 1;
+        a.dispatch(KeyAction::Down);
+        assert_eq!(a.message_idx, filtered_len - 1, "cannot move past last filtered row");
+    }
+
+    #[test]
+    fn esc_restores_full_folder_list() {
+        // Given: a filtered search list showing a subset of the folder
+        let mut a = app();
+        let full_len = a.all_messages.len();
+        let needle = a.all_messages[0].headers.subject.clone();
+        activate_search(&mut a, &needle);
+        assert!(a.messages.len() < full_len);
+
+        // When: the user clears or cancels search (Esc)
+        a.dispatch(KeyAction::BackToList);
+
+        // Then: the full folder message list is shown again
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.messages.len(), full_len);
+        assert!(a.search_input.value().is_empty());
+    }
+
+    #[test]
+    fn empty_query_shows_full_list() {
+        // Given: search mode open with an empty query
+        let mut a = app();
+        let full_len = a.messages.len();
+        a.dispatch(KeyAction::Search);
+
+        // When: the list is shown (empty query)
+        a.run_search();
+
+        // Then: all folder messages remain visible
+        assert_eq!(a.messages.len(), full_len);
+    }
+
+    #[test]
+    fn no_matches_shows_empty_list() {
+        // Given: a folder with messages and a query that matches none
+        let mut a = app();
+        assert!(!a.messages.is_empty());
+
+        // When: the user runs that search
+        activate_search(&mut a, "zzznomatchzzz");
+
+        // Then: the message list is empty and j/k do not select a hidden message
+        assert!(a.messages.is_empty());
+        assert!(a.current_message().is_none());
+        a.focus = Focus::MessageList;
+        a.dispatch(KeyAction::Down);
+        assert!(a.current_message().is_none());
+    }
+
+    #[test]
+    fn enter_keeps_filtered_list() {
+        // Given: an active filtered search with matches
+        let mut a = app();
+        let needle = a.messages[0].headers.subject.clone();
+        activate_search(&mut a, &needle);
+        let filtered_len = a.messages.len();
+        assert!(filtered_len > 0);
+
+        // When: the user presses Enter
+        a.dispatch(KeyAction::OpenMessage);
+
+        // Then: leave search mode without restoring the full unfiltered list
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.messages.len(), filtered_len);
     }
 }
