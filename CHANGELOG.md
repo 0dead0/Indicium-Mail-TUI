@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Search date filters (`after:` / `before:`).** In TUI `/` search and MCP `search`, narrow by IMAP INTERNALDATE using local calendar days (Gmail-like: `after` inclusive from midnight, `before` exclusive). Absolute `YYYY-MM-DD` plus relative `today`, `yesterday`, `Nd`. Local cache only; bad tokens ignored; last duplicate wins.
 - **Mark as spam (`S`).** Sets IMAP `$Junk` on the message and moves it to Trash (same destination as delete for now). Plain `s` remains star. MCP tool `mark_as_spam`. Spam is distinct from `\Flagged` for later filtering work.
 - **Keyboard expand/collapse for sidebar accounts.** Account headers are selectable with `j`/`k`. `Enter` or `→` expands a collapsed account; `Enter` or `←` collapses an expanded one. On a folder, `Enter`/`→` focuses the message list; `←` selects the parent account. `←`/`→` also move focus Sidebar ↔ List ↔ Reader (alongside Tab).
 - **Background UID backfill after the recent-window first sync.** Older envelopes fill in in 500-UID chunks during quiet IDLE without changing the forward `uid_next` cursor. Cursor stored in `folder_backfill` (migration `0007`). Existing folders that already have local UID 1 are marked complete. Gmail All Mail is not auto-backfilled; `\Noselect` folders are never selected.

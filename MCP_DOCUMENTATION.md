@@ -126,12 +126,19 @@ Fetch the full body of a message. Automatically downloads from IMAP if not yet c
 ---
 
 ### `search`
-Full-text search across all messages using SQLite FTS5.
+Full-text search across cached messages using SQLite FTS5, plus optional date filters in the query string.
+
+**Date operators** (IMAP `INTERNALDATE`, local calendar days, Gmail-like):
+- `after:YYYY-MM-DD` — `internal_date >=` start of that local day
+- `before:YYYY-MM-DD` — `internal_date <` start of that local day
+- Relative: `today`, `yesterday`, `Nd` (e.g. `after:7d`)
+- Bad values are ignored; duplicate operators: last wins
+- Date-only queries (no text) are allowed; results are from the **local cache** only
 
 **Parameters:**
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `query` | string | yes | Search terms |
+| `query` | string | yes | Search terms and optional `after:` / `before:` tokens |
 | `account_id` | string (UUID) | no | Restrict to one account |
 | `limit` | integer | no | Max results (default 25) |
 
