@@ -400,6 +400,11 @@ fn map_search(key: KeyEvent) -> Option<KeyAction> {
     match key.code {
         KeyCode::Esc => Some(KeyAction::BackToList),
         KeyCode::Enter => Some(KeyAction::OpenMessage),
+        // Arrows navigate the filtered list; j/k would type into the query.
+        KeyCode::Up => Some(KeyAction::Up),
+        KeyCode::Down => Some(KeyAction::Down),
+        KeyCode::PageUp => Some(KeyAction::PageUp),
+        KeyCode::PageDown => Some(KeyAction::PageDown),
         _ => None,
     }
 }
@@ -445,6 +450,23 @@ mod tests {
         assert_eq!(
             map_key(Focus::MessageList, Mode::Normal, key('s')),
             Some(KeyAction::ToggleFlag)
+        );
+    }
+
+    #[test]
+    fn search_mode_arrows_map_to_up_down() {
+        // Given: search mode keymap
+        // When: Up / Down are pressed
+        // Then: list navigation actions are produced (not typed into the query)
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(
+            map_key(Focus::MessageList, Mode::Search, up),
+            Some(KeyAction::Up)
+        );
+        assert_eq!(
+            map_key(Focus::MessageList, Mode::Search, down),
+            Some(KeyAction::Down)
         );
     }
 }

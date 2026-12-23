@@ -43,7 +43,7 @@ SQLite persistence layer (sqlx + migrations).
 
 - WAL journal mode, foreign keys on, 5s busy timeout
 - Tables: `accounts`, `folders`, `messages`, `threads`, `drafts`, `folder_attachment_scan`, `folder_backfill` + FTS5 `messages_fts`
-- Repos: `AccountRepo`, `FolderRepo`, `MessageRepo`, `DraftRepo`, `SearchRepo`
+- Repos: `AccountRepo`, `FolderRepo`, `MessageRepo`, `DraftRepo`, `SearchRepo` (FTS5 + `after:`/`before:` via `imt_core::parse_search_query`; effective-empty query → no rows). TUI `/` shares date parse/bounds but matches text on subject/from/snippet only (not FTS body).
 - Migrations (applied in lexical order, recorded idempotently): `idx_messages_folder_date` on `(folder_id, internal_date DESC)` + FTS5 triggers (0001-0003), `messages.has_attachments` column (0004), `folder_attachment_scan` table tracking the one-time per-folder attachment rescan (0005), `accounts.keep_on_server` column defaulting to 1 (0006), `folder_backfill` backward UID cursor with seed for folders whose local `MIN(uid) <= 1` (0007)
 - `secrets` module: file storage at `~/.local/share/indicium-mail-tui/secrets/<id>:<kind>` (0600). Set `IMT_USE_KEYRING=1` to route through the OS keyring instead. Keys stored per account: `imap_password`, `smtp_password`, `oauth_access_token`, `oauth_access_expiry`, `oauth_refresh_token`, `oauth_client_secret`.
 
@@ -62,14 +62,15 @@ Protocol adapters behind the `MailBackend` async trait.
 ### `imt-sync`
 Event-driven sync engine.
 
-- `SyncEngine` owns per-account async workers, each:
+- `SyncEngine` owns per-account async workers, each with **one IMAP session**. Engine methods (`fetch_body`, `sync_folder`, `set_flag`, `move_message`, …) enqueue jobs on that worker (soft priority: user before background; `sync_folder_background` for SyncAll / SyncAccount) instead of opening extra connections.
+- Each worker:
   1. calls `ensure_fresh_tokens()` to refresh OAuth2 access tokens if within 60 seconds of expiry
   2. connects (emits `AccountConnecting`/`AccountConnected`)
   3. lists folders (skips IMAP `\Noselect` / bare `[Gmail]`), persists, **prunes** stored folders missing from LIST or non-selectable, emits `FolderListUpdated`
   4. envelope-syncs the **primary folder only** (Inbox role, else first folder) then enters IDLE. Other folders sync on demand when opened while stale (`uid_next == 0`), via current-folder refresh / auto-refresh, or SyncAccount (bulk polls skip All Mail).
   5. First sync / attachment scan / uidvalidity resync fetch only a **recent UID window** (`INITIAL_SYNC_UID_WINDOW`, default 500), not full history. Incremental sync uses `uid_next` as the forward tip. After each folder envelope sync, **vanished-UID reconcile** drops local rows whose UIDs are gone on the server (`MailBackend::existing_uids`), except local-only archives when `keep_on_server == false` and `has_body`.
-  6. After quiet IDLE (~45s), runs **one historical backfill chunk** (older UIDs below `folder_backfill.backfill_low`) without moving `uid_next`. Priority: IDLE folder → Inbox → others; Gmail All Mail is skipped by default. `\Noselect` paths are never selected.
-  7. on IDLE `EXISTS`/`EXPUNGE`/`FETCH`: re-syncs the inbox and re-enters IDLE
+  6. After quiet IDLE (~45s), runs **one historical backfill chunk** (older UIDs below `folder_backfill.backfill_low`) without moving `uid_next`, then drains any queued user jobs. Priority: IDLE folder → Inbox → others; Gmail All Mail is skipped by default. `\Noselect` paths are never selected.
+  7. on IDLE `EXISTS`/`EXPUNGE`/`FETCH` or a queued job: ends IDLE, runs pending jobs / re-syncs the inbox as needed, and re-enters IDLE
 - Auto-refresh (TUI setting, default 60s) syncs **only the current folder**, not the whole tree.
 - Exponential backoff (5s -> 5min) on connection errors
 - `password.rs`: `imap_provider_for(&account)` and `smtp_provider_for(&account)` return auth-method-aware `PasswordProvider` closures (load `imap_password` for password accounts, `oauth_access_token` for OAuth2 accounts); `ensure_fresh_tokens()` handles silent token refresh - missing or malformed `oauth_access_expiry` is treated as expired (forces refresh); a missing refresh token returns an explicit `"please re-authenticate the account"` error.
@@ -77,7 +78,7 @@ Event-driven sync engine.
 - `empty_trash(folder_id)`: marks every UID in the folder `\Deleted` via the new `MailBackend::expunge_folder` method (IMAP `UID STORE 1:* +FLAGS \Deleted` + `EXPUNGE`), then calls `MessageRepo::delete_by_folder` and emits `FolderCountsChanged { total: 0, unread: 0 }`. The TUI binds this to `Shift+E` and refuses to run unless the current folder's role is `Trash`.
 - `send`: relies on the next folder sync to fetch the canonical Sent envelope from IMAP rather than inserting a `UID(0)` stub locally - eliminates the duplicate-row bug after a transient DB error.
 - `fetch_body`: downloads and persists the body, then - if the account has `keep_on_server == false` - calls `MailBackend::delete_uid` to remove the message from the server. The local copy is kept; vanish reconcile skips those `has_body` archives. If `UID FETCH` finds no message, the engine applies the same purge rule for that UID, emits `MessageRemoved`, and returns `"Message no longer on server"`.
-- Public methods: `add_account(account, password, oauth_exchange)`, `update_account`, `remove_account`, `sync_folder`, `fetch_body`, `send`, `move_message`, `empty_trash`, `shutdown`
+- Public methods: `add_account(account, password, oauth_exchange)`, `update_account`, `remove_account`, `sync_folder`, `sync_folder_background`, `fetch_body`, `send`, `move_message`, `empty_trash`, `shutdown`
 
 `OAuthExchange` (in `engine.rs`): `{ client_id, client_secret, code, verifier, redirect_uri }` - passed through from the TUI onboarding form when saving an OAuth2 account; the engine performs the async HTTP code exchange and stores resulting tokens in secrets.
 
@@ -91,6 +92,8 @@ Ratatui application.
 - `App::tick()` runs every 250ms; pulls fresh state from the data source so background sync events become visible automatically
 
 **Mouse**: the menu bar and all three panes are clickable. `App::handle_mouse` routes by the pane/menu rects stashed during `ui::draw` (`ui_menu` / `ui_sidebar` / `ui_list` / `ui_reader`). Clicking a top menu opens its dropdown or runs it; clicking a sidebar account toggles its expansion and a folder switches to it; clicking a message opens it in the reader; the scroll wheel scrolls the pane under the cursor. Pane dividers and the compose window remain drag-to-resize/move, and the layout persists. Sidebar keyboard navigation uses `sidebar_on_account` so account headers are selectable: `Enter`/`→`/`←` expand, collapse, or move panes as in the help overlay. The sidebar and message list keep selection in view via Ratatui list/table offset (`sidebar_offset` / `list_offset`); mouse hit-testing uses the same offsets.
+
+**Search (`/`)**: filters the message list against the sidebar scope — current folder, or all folders when the account header is selected. Account-wide rows show a `[Folder]` subject prefix; opening a hit (Enter or mouse) switches the sidebar to that folder. Match count in the overlay is the visible list size; an empty filter shows `(no matches)`. Enter keeps the filter (status shows `[filter: …]` / Esc clears; `/` reopens with the same query to refine). Landing on an account header reloads the account-wide corpus immediately.
 
 **AI reply** (`ai.rs`): `Ctrl-G` in compose drafts/refines a reply via a local AI CLI (Claude/Gemini/Codex, chosen in Settings) in the background; `Ctrl-T` opens an instruction/context dialog first. The CLI runs in an isolated temp working directory with an `attachments/` subdir; any files the model writes there are auto-attached to the draft. For a brand-new compose (not a reply/forward) the background-selected message is ignored.
 
@@ -109,7 +112,7 @@ Binary, integration layer.
 - Message bodies live in a sibling `Arc<Mutex<lru::LruCache<MessageId, MessageBody>>>` capped at 1000 entries - prevents unbounded memory growth on long sessions.
 - `SyncDataSource` implements `DataSource` against the snapshot for reads and a `Command` channel for writes. Optimistic snapshot mutations (move, toggle flag) only run *after* the engine command is successfully enqueued, so a closed channel never leaves the UI in an inconsistent state.
 - `delete_message` returns an explicit error when no Trash folder is configured rather than silently dropping the local row.
-- `mark_as_spam` sets `$Junk` (`Flag::spam()`) then moves to Trash; TUI binds `S` (Shift+S). Errors like delete when Trash is missing.
+- `mark_as_spam` sets `$Junk` (`Flag::spam()`) then moves to Junk/Spam; TUI binds `S` (Shift+S). Errors when Junk is missing. MCP clears `$Junk` best-effort if the move fails after the flag was set.
 - `command_worker` consumes `Command`s and dispatches to `SyncEngine`. `Command::AddAccount` carries an optional `OAuthExchange`; when present, the worker passes it to `engine.add_account()` for async token exchange.
 - Account workers spawn in parallel at startup via `futures::future::join_all` (both `run_tui` and `run_mcp`).
 - CLI subcommands handle account management without launching the TUI. `--imap-tls` / `--smtp-tls` reject invalid values at parse time (clap `value_parser`).
@@ -178,4 +181,5 @@ Logs are written to `~/.local/share/indicium-mail-tui/imt.log` (rotating is the 
 - `thread_id` is not populated by the sync engine; the message list is flat. Conversations are reconstructed on demand for the thread view (`t`) from RFC 822 references only.
 - Per-folder index in the sidebar updates on tick; the message list loads in 500-message pages on scroll, while in-app `/` search currently searches only loaded snapshot messages.
 - `xdg-open` is used to launch the OAuth2 authorization URL; on macOS use `open` (set via `$BROWSER` or a shell alias)
-- IMAP connections are opened per-operation for `move`, `set_flag`, `fetch_body`, `sync_folder`. A connection-reuse refactor would reduce per-op TLS handshake overhead but is not yet wired in.
+- Each account worker owns a **single IMAP session**. User and background ops (`fetch_body`, `sync_folder`, flags, move, append, …) are queued onto that worker (soft priority: user before background) instead of opening a new connection per call. A provider “too many simultaneous connections” Alert is surfaced as `NetError::ConnectionLimit`, not as an auth failure.
+- Body fetch hygiene: IMAP body is requested only when viewing a message (**MessageList** / **Reader** focus, or **conversation/thread** mode). Sidebar open/highlight uses cache only. Selection and pane-focus changes debounce the request; render paths never side-effect a fetch. After a failed/timed-out fetch, the UI re-arms a capped retry without requiring ↑/↓. Queued `FetchBody` jobs are **latest-wins**; `jobs::submit` times out (~45s) so `in_flight` can clear. Folder sync (open / Sync All / Sync Account) enqueues without blocking the command worker, so body fetch and flags can still reach the account job queue.

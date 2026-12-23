@@ -42,11 +42,11 @@ pub fn render(f: &mut Frame, full: Rect) {
         ("a", "attachments (reader focus)"),
         ("u", "toggle read / unread"),
         ("s", "★ mark / unmark important"),
-        ("S", "mark as spam (flag + move to Trash)"),
+        ("S", "mark as spam (flag + move to Junk)"),
         ("v", "move to folder"),
         ("d", "delete (moves to Trash)"),
         ("E", "empty Trash (only in Trash folder)"),
-        ("/", "search"),
+        ("/", "search (folder/account scope; ↑↓ while typing; after:/before:; Enter keeps; Esc clears; / refines)"),
         ("o", "open HTML body in browser"),
         ("A", "add account (sidebar focus)"),
     ]));

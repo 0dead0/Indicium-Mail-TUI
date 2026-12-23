@@ -126,16 +126,27 @@ Fetch the full body of a message. Automatically downloads from IMAP if not yet c
 ---
 
 ### `search`
-Full-text search across all messages using SQLite FTS5.
+Full-text search across cached messages using SQLite FTS5, plus optional date filters in the query string.
+
+**Date operators** (IMAP `INTERNALDATE`, local calendar days, Gmail-like):
+- `after:YYYY-MM-DD` — `internal_date >=` start of that local day
+- `before:YYYY-MM-DD` — `internal_date <` start of that local day
+- A space after the colon is allowed (`after: 2024-06-15`)
+- Relative: `today`, `yesterday`, `Nd` only (e.g. `after:7d`; bare digits like `after:7` are ignored)
+- Bad / out-of-range values are ignored; duplicate operators: last wins
+- Date-only queries (no text) are allowed; results are from the **local cache** only
+- A query that is only ignored tokens (e.g. `after:nope`) returns **no rows** (not an unfiltered recent slice)
+
+**Text vs TUI:** MCP/`SearchRepo` text uses SQLite FTS5 (subject/from/to/body). TUI `/` matches subject/from/snippet with token AND. Date operators are shared; combined text+date hit sets can differ.
 
 **Parameters:**
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `query` | string | yes | Search terms |
+| `query` | string | yes | Search terms and optional `after:` / `before:` tokens |
 | `account_id` | string (UUID) | no | Restrict to one account |
 | `limit` | integer | no | Max results (default 25) |
 
-**Returns:** JSON array of matching messages (same shape as `list_messages`).
+**Returns:** JSON array of matching messages (same shape as `list_messages`). The `date` field is IMAP **INTERNALDATE** (RFC3339), matching `list_messages` and the `after:` / `before:` filter — not the header `Date:`.
 
 ---
 
@@ -225,16 +236,31 @@ Move a message to Trash. Returns an error if no Trash folder is configured for t
 ---
 
 ### `mark_as_spam`
-Mark a message as spam: set the `$Junk` flag and move it to Trash (MVP; destination may change later).
+Mark a message as spam: set the `$Junk` flag and move it to Junk/Spam.
 
 **Parameters:**
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `message_id` | string (UUID) | yes | Message to mark as spam |
 
-**Returns:** `"Marked as spam and moved to Trash"` on success.
+**Returns:** `"Marked as spam and moved to Junk"` on success. Errors if the account has no Junk folder.
 
-**Errors:** Same as `delete_message` when no Trash folder is configured.
+**Errors:** `"No Junk folder configured - cannot mark as spam. Move to a folder instead."` when the account has no folder with the Junk role. If the move fails after `$Junk` was set, the tool clears `$Junk` best-effort and returns the move error.
+
+---
+
+### `sync_folder`
+Trigger an explicit one-shot IMAP sync for a specific folder (updates the local cache).
+
+**Parameters:**
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `account_id` | string (UUID) | yes | Account that owns the folder |
+| `folder_id` | string (UUID) | yes | Folder to sync (from `list_folders`) |
+
+**Returns:** `"Folder synced"` when IMAP sync ran; `"Folder skipped (not selectable)"` when the folder path is not selectable (e.g. bare `[Gmail]`) — no IMAP work, same gate as the sync engine.
+
+**Errors:** Invalid/missing UUIDs; `folder_id not found` (including if the row disappears between lookup and sync); `folder_id does not belong to account_id` when the folder is from another account; IMAP/engine errors from the sync itself (including `account worker not running`). The call waits on the account worker and may fail with an IMAP job timeout (~45s) even if that sync later finishes in the background — wait briefly and re-check with `list_messages` / retry once if needed.
 
 ---
 

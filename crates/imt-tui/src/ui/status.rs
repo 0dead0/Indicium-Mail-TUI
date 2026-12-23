@@ -28,20 +28,31 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         Mode::Thread => "THREAD",
     };
     let hints = match app.mode {
-        Mode::Normal => "[↑↓] move  [←→] pane  [Enter] open  [Tab] pane  │  [c] compose  [r] reply  [a] attachments  │  [/] search  [F10] menu  [?] help  [q] quit",
-        Mode::Menu => "[←→ / Tab] menus  [↑↓] open / select  [Enter] run  [Esc] exit",
-        Mode::Compose => "[Tab] next  [Ctrl+G] AI reply  [Ctrl+S] send  [Ctrl+D] save  [Esc] cancel",
-        Mode::Search => "[/] search  [Enter] jump  [Esc] cancel",
-        Mode::Help => "[Esc] close",
-        Mode::Onboarding => "[Tab] next  [Shift-Tab] prev  [Ctrl+S] save  [Esc] cancel  [←/→] cycle",
-        Mode::Settings => "[Tab] next  [Space] toggle  [←/→] cycle  [Ctrl+S] save  [Esc] cancel",
-        Mode::Accounts => "[↑↓] up/down  [e] edit  [Enter] select  [d] delete  [a] add  [Esc] cancel",
-        Mode::Move => "[↑↓] move  [Enter] select  [Esc] cancel",
-        Mode::Info => "Esc / q / i  close",
-        Mode::FilePicker => "[↑↓] move  [Space] select  [Enter] confirm  [Backspace] up  [Esc] cancel",
-        Mode::AttachmentViewer => "[↑↓] navigate  [Enter] view  [s] save  [Esc] close",
-        Mode::HtmlViewer => "[↑↓] scroll  [o / Esc] close",
-        Mode::Thread => "[↑↓] select message  [PgUp/PgDn] scroll  [a] attachments  [Esc] close",
+        Mode::Normal if app.message_filter_active() => {
+            let q = app.search_input.value();
+            let q = if q.chars().count() > 24 {
+                format!("{}…", q.chars().take(23).collect::<String>())
+            } else {
+                q.to_string()
+            };
+            format!(
+                "[filter: {q}]  [Esc] clear  [/] refine  │  [↑↓] move  [Enter] open  [?] help  [q] quit"
+            )
+        }
+        Mode::Normal => "[↑↓] move  [←→] pane  [Enter] open  [Tab] pane  │  [c] compose  [r] reply  [a] attachments  │  [/] search  [F10] menu  [?] help  [q] quit".to_string(),
+        Mode::Menu => "[←→ / Tab] menus  [↑↓] open / select  [Enter] run  [Esc] exit".to_string(),
+        Mode::Compose => "[Tab] next  [Ctrl+G] AI reply  [Ctrl+S] send  [Ctrl+D] save  [Esc] cancel".to_string(),
+        Mode::Search => "[↑↓] move hits  [/] type  [Enter] keep filter  [Esc] clear".to_string(),
+        Mode::Help => "[Esc] close".to_string(),
+        Mode::Onboarding => "[Tab] next  [Shift-Tab] prev  [Ctrl+S] save  [Esc] cancel  [←/→] cycle".to_string(),
+        Mode::Settings => "[Tab] next  [Space] toggle  [←/→] cycle  [Ctrl+S] save  [Esc] cancel".to_string(),
+        Mode::Accounts => "[↑↓] up/down  [e] edit  [Enter] select  [d] delete  [a] add  [Esc] cancel".to_string(),
+        Mode::Move => "[↑↓] move  [Enter] select  [Esc] cancel".to_string(),
+        Mode::Info => "Esc / q / i  close".to_string(),
+        Mode::FilePicker => "[↑↓] move  [Space] select  [Enter] confirm  [Backspace] up  [Esc] cancel".to_string(),
+        Mode::AttachmentViewer => "[↑↓] navigate  [Enter] view  [s] save  [Esc] close".to_string(),
+        Mode::HtmlViewer => "[↑↓] scroll  [o / Esc] close".to_string(),
+        Mode::Thread => "[↑↓] select message  [PgUp/PgDn] scroll  [a] attachments  [Esc] close".to_string(),
     };
     let (sync_text, sync_style) = if app.is_busy() {
         (format!(" {} {} ", app.spinner_frame(), app.backend_status), theme::accent())

@@ -11,7 +11,7 @@ use crate::keymap::Focus;
 use crate::theme;
 
 /// Flat visible-row index for the current sidebar cursor (account header or folder).
-fn selected_row(app: &App) -> Option<usize> {
+pub(crate) fn selected_row(app: &App) -> Option<usize> {
     let mut row = 0usize;
     for (ai, av) in app.accounts.iter().enumerate() {
         if ai == app.sidebar_account_idx && app.sidebar_on_account {
@@ -95,4 +95,76 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     state.select(selected_row(app));
     f.render_stateful_widget(list, area, &mut state);
     app.sidebar_offset = state.offset();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::InMemoryDataSource;
+    use crate::keymap::Focus;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::sync::Arc;
+
+    fn sample_app() -> App {
+        App::new(Arc::new(InMemoryDataSource::sample()))
+    }
+
+    #[test]
+    fn selected_row_maps_account_header_and_folder() {
+        // Given: sample sidebar with account 0 expanded
+        let mut a = sample_app();
+
+        // When: cursor is on the account header
+        a.sidebar_on_account = true;
+        a.sidebar_account_idx = 0;
+        // Then: flat row 0
+        assert_eq!(selected_row(&a), Some(0));
+
+        // When: cursor is on the third folder (index 2)
+        a.sidebar_on_account = false;
+        a.sidebar_folder_idx = 2;
+        // Then: flat row 3 (header + two folders above)
+        assert_eq!(selected_row(&a), Some(3));
+    }
+
+    #[test]
+    fn render_scrolls_viewport_to_keep_selection_visible() {
+        // Given: a short sidebar pane and selection on the last folder of account 0
+        let mut a = sample_app();
+        a.focus = Focus::Sidebar;
+        a.sidebar_on_account = false;
+        a.sidebar_folder_idx = a.accounts[0].folders.len() - 1;
+        a.sidebar_offset = 0;
+        let backend = TestBackend::new(28, 6); // inner height 4
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // When: the sidebar is painted
+        terminal
+            .draw(|f| render(f, f.area(), &mut a))
+            .unwrap();
+
+        // Then: offset advances so the selection is in view
+        let sel = selected_row(&a).expect("folder selection maps to a row");
+        assert!(
+            a.sidebar_offset > 0,
+            "expected scroll; offset={} sel={}",
+            a.sidebar_offset,
+            sel
+        );
+        assert!(
+            sel >= a.sidebar_offset,
+            "selection {sel} should be at or below offset {}",
+            a.sidebar_offset
+        );
+
+        // When: selection moves back to the account header and we paint again
+        a.sidebar_on_account = true;
+        terminal
+            .draw(|f| render(f, f.area(), &mut a))
+            .unwrap();
+
+        // Then: viewport follows upward to show the header
+        assert_eq!(a.sidebar_offset, 0);
+    }
 }

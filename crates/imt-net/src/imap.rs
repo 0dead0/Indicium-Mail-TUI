@@ -233,7 +233,7 @@ impl ImapBackend {
                 client
                     .login(username, password)
                     .await
-                    .map_err(|(e, _)| NetError::Auth(e.to_string()))
+                    .map_err(|(e, _)| crate::error::classify_imap_auth_failure(e.to_string()))
             }
             AuthMethod::OAuth2 { username, .. } => {
                 let access_token = (self.password_provider)(username).ok_or_else(|| {
@@ -253,7 +253,7 @@ impl ImapBackend {
                 client
                     .authenticate("XOAUTH2", &mut auth)
                     .await
-                    .map_err(|(e, _)| NetError::Auth(e.to_string()))
+                    .map_err(|(e, _)| crate::error::classify_imap_auth_failure(e.to_string()))
             }
         }
     }

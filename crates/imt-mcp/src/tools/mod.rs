@@ -5,6 +5,7 @@ pub mod search;
 pub mod compose;
 pub mod flags;
 pub mod move_;
+pub mod sync;
 
 pub fn all_tools() -> Vec<serde_json::Value> {
     vec![
@@ -73,13 +74,13 @@ pub fn all_tools() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "search",
-            "description": "Full-text search across messages, optionally scoped to an account.",
+            "description": "Full-text search across cached messages (SQLite FTS5; may match body), optionally scoped to an account. Query may include after:/before: on IMAP INTERNALDATE (local calendar days, Gmail-like): after:YYYY-MM-DD (inclusive from midnight; space after colon ok), before:YYYY-MM-DD (exclusive), plus today, yesterday, Nd only (e.g. after:7d). Bad/out-of-range tokens ignored; last duplicate wins. Date-only ok. Query that is only ignored tokens returns no rows. Result date is INTERNALDATE (same as list_messages).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "The search query string."
+                        "description": "Search terms and optional after:/before: tokens (YYYY-MM-DD, today, yesterday, Nd e.g. 7d)."
                     },
                     "account_id": {
                         "type": "string",
@@ -225,7 +226,7 @@ pub fn all_tools() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "mark_as_spam",
-            "description": "Mark a message as spam ($Junk flag) and move it to Trash.",
+            "description": "Mark a message as spam ($Junk flag) and move it to Junk/Spam.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

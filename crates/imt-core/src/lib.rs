@@ -12,6 +12,7 @@ pub mod draft;
 pub mod event;
 pub mod error;
 pub mod id;
+pub mod search_query;
 
 pub use address::Address;
 pub use account::{Account, AccountId, AuthMethod, ImapConfig, NewAccountForm, OAuthProvider, SmtpConfig, Tls};
@@ -23,3 +24,6 @@ pub use draft::{Draft, DraftId, DraftKind};
 pub use event::SyncEvent;
 pub use error::{CoreError, Result};
 pub use id::Uid;
+pub use search_query::{
+    is_empty_search, matches_date_bounds, matches_search_text, parse_search_query, ParsedSearchQuery,
+};

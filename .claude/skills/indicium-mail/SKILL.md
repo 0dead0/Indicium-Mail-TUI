@@ -47,14 +47,15 @@ Restart the host; the mail tools appear automatically. (You can also run
 | `list_folders` | Folders for an account (get `folder_id`, roles, counts). |
 | `list_messages` | Messages in a folder (paginated): subject, from, date, snippet, flags. |
 | `read_message` | Full body of a message (auto-downloads from IMAP if needed). |
-| `search` | Full-text search across cached messages. |
+| `search` | FTS5 search (may include body); `after:`/`before:` on INTERNALDATE (`YYYY-MM-DD`, `today`, `yesterday`, `Nd` e.g. `7d`; space after `:` ok). Result `date` is INTERNALDATE. Ignored-only query → no rows. |
 | `send` | Send a new email. Pass `attachments` (a list of local file paths) to attach files. |
 | `reply` | Reply / reply-all to a message (correct threading headers). Pass `attachments` (a list of local file paths) to attach files you generated. |
 | `mark_read` | Mark read / unread. |
 | `toggle_flag` | Star / unstar. |
-| `mark_as_spam` | Set `$Junk` and move to Trash. |
+| `mark_as_spam` | Set `$Junk` and move to Junk/Spam. |
 | `move_message` | Move to another folder. |
 | `delete_message` | Move to Trash. |
+| `sync_folder` | One-shot IMAP sync for `account_id` + `folder_id`; skip text if not selectable; may time out ~45s while sync still finishes. |
 
 Typical flow: `list_accounts` -> `list_folders` -> `list_messages` (inbox) ->
 `read_message` -> `reply`/`send`. See `MCP_DOCUMENTATION.md` for exact parameter

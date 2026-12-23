@@ -22,6 +22,18 @@ pub trait DataSource: Send + Sync {
     fn message_body(&self, message: MessageId) -> Option<MessageBody>;
     /// Request an asynchronous fetch of the full body for `message` if not cached. Default: no-op.
     fn request_body(&self, _message: MessageId) {}
+    /// Return a cached body only (no IMAP / network fetch). Default: `message_body`.
+    fn cached_message_body(&self, message: MessageId) -> Option<MessageBody> {
+        self.message_body(message)
+    }
+    /// Request a body download when missing. Default: delegate to `request_body`.
+    fn request_message_body(&self, message: MessageId) {
+        self.request_body(message);
+    }
+    /// True while a body fetch for `message` is already in flight (skip redundant retries).
+    fn is_body_fetch_in_flight(&self, _message: MessageId) -> bool {
+        false
+    }
     /// All messages in the same conversation as `message`, oldest-first.
     /// Default returns just the message itself (no threading).
     fn thread(&self, message: MessageId) -> Vec<Message> {
@@ -61,9 +73,13 @@ pub trait DataSource: Send + Sync {
     fn delete_message(&self, _message: MessageId) -> anyhow::Result<()> {
         Ok(())
     }
-    /// Mark a message as spam: set the spam flag and move to Trash (MVP).
+    /// Mark a message as spam: set the spam flag and move to Junk.
     fn mark_as_spam(&self, _message: MessageId) -> anyhow::Result<()> {
         anyhow::bail!("mark_as_spam not supported by this data source")
+    }
+    /// Mark a message as not spam: clear the spam flag and move to Inbox.
+    fn mark_as_not_spam(&self, _message: MessageId) -> anyhow::Result<()> {
+        anyhow::bail!("mark_as_not_spam not supported by this data source")
     }
     /// Permanently delete every message in `folder` (intended for Trash).
     /// Default: no-op.
@@ -102,7 +118,7 @@ pub struct InMemoryDataSource {
     load_more_calls: Arc<Mutex<Vec<FolderId>>>,
     /// Folders currently marked as loading more messages. For tests.
     loading_more: Arc<Mutex<HashSet<FolderId>>>,
-    /// Recorded `request_body` calls (newest last). For tests.
+    /// Recorded body-fetch requests (newest last). For tests.
     body_requests: Arc<Mutex<Vec<MessageId>>>,
 }
 
@@ -130,8 +146,30 @@ impl InMemoryDataSource {
         std::mem::take(&mut *self.refreshes.lock().unwrap())
     }
 
-    /// Resolve Trash for the account that owns `message`.
-    fn trash_for(&self, message: MessageId) -> anyhow::Result<FolderId> {
+    /// Drain recorded body-fetch requests (test helper).
+    pub fn take_body_requests(&self) -> Vec<MessageId> {
+        std::mem::take(&mut *self.body_requests.lock().unwrap())
+    }
+
+    /// Drop every cached / embedded body so tests can observe fetch requests.
+    pub fn strip_bodies_for_tests(&self) {
+        let mut store = self.inner.lock().unwrap();
+        store.bodies.clear();
+        for msgs in store.messages.values_mut() {
+            for m in msgs.iter_mut() {
+                m.body = None;
+            }
+        }
+    }
+
+    /// Resolve a special-role folder for the account that owns `message`.
+    fn folder_role_for(&self, message: MessageId, role: FolderRole) -> anyhow::Result<FolderId> {
+        let label = match role {
+            FolderRole::Trash => "Trash",
+            FolderRole::Junk => "Junk",
+            FolderRole::Inbox => "Inbox",
+            _ => "folder",
+        };
         let store = self.inner.lock().unwrap();
         let acc = store
             .messages
@@ -144,10 +182,12 @@ impl InMemoryDataSource {
             store
                 .folders
                 .get(&aid)
-                .and_then(|fs| fs.iter().find(|f| f.role == FolderRole::Trash).map(|f| f.id))
+                .and_then(|fs| fs.iter().find(|f| f.role == role).map(|f| f.id))
         })
         .ok_or_else(|| {
-            anyhow::anyhow!("No Trash folder configured - cannot delete. Move to a folder instead.")
+            anyhow::anyhow!(
+                "No {label} folder configured - cannot complete action. Move to a folder instead."
+            )
         })
     }
 
@@ -156,21 +196,10 @@ impl InMemoryDataSource {
         std::mem::take(&mut *self.load_more_calls.lock().unwrap())
     }
 
-    /// Drain recorded `request_body` invocations (test helper).
-    pub fn take_body_requests(&self) -> Vec<MessageId> {
-        std::mem::take(&mut *self.body_requests.lock().unwrap())
-    }
-
     /// Remove all cached bodies (both from the body cache and message envelopes)
     /// to simulate uncached messages in tests.
     pub fn clear_bodies(&self) {
-        let mut store = self.inner.lock().unwrap();
-        store.bodies.clear();
-        for msgs in store.messages.values_mut() {
-            for m in msgs.iter_mut() {
-                m.body = None;
-            }
-        }
+        self.strip_bodies_for_tests();
     }
 
     /// Mark a folder as loading more messages (test helper).
@@ -194,6 +223,11 @@ impl InMemoryDataSource {
         }
     }
 
+    /// Resolve Trash for the account that owns `message`.
+    fn trash_for(&self, message: MessageId) -> anyhow::Result<FolderId> {
+        self.folder_role_for(message, FolderRole::Trash)
+    }
+
     /// Set `uid_next` on a folder (test helper for stale / fresh scenarios).
     pub fn set_folder_uid_next(&self, folder: FolderId, uid_next: u32) {
         let mut store = self.inner.lock().unwrap();
@@ -203,6 +237,63 @@ impl InMemoryDataSource {
                 return;
             }
         }
+    }
+
+    /// Test helper: set IMAP INTERNALDATE for a message (any folder).
+    pub fn set_test_internal_date(&self, id: MessageId, date: chrono::DateTime<chrono::Utc>) {
+        let mut store = self.inner.lock().unwrap();
+        for msgs in store.messages.values_mut() {
+            if let Some(m) = msgs.iter_mut().find(|m| m.id == id) {
+                m.internal_date = date;
+                return;
+            }
+        }
+    }
+
+    /// Insert a simple envelope into a folder (test helper).
+    pub fn insert_test_message(&self, folder_id: FolderId, subject: &str) -> MessageId {
+        use chrono::Utc;
+        use imt_core::{Flag, Message, MessageHeaders, Uid};
+        let mut store = self.inner.lock().unwrap();
+        let account_id = store
+            .folders
+            .iter()
+            .find_map(|(aid, fs)| fs.iter().any(|f| f.id == folder_id).then_some(*aid))
+            .expect("folder belongs to an account");
+        let uid = store
+            .messages
+            .get(&folder_id)
+            .map(|ms| ms.iter().map(|m| m.uid.0).max().unwrap_or(0) + 1)
+            .unwrap_or(1);
+        let id = MessageId::new();
+        let now = Utc::now();
+        let msg = Message {
+            id,
+            account_id,
+            folder_id,
+            thread_id: None,
+            uid: Uid(uid),
+            headers: MessageHeaders {
+                rfc_message_id: Some(format!("<test-{uid}@example.com>")),
+                in_reply_to: None,
+                references: Vec::new(),
+                from: vec![Address::new("test@example.com")],
+                to: Vec::new(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: Vec::new(),
+                subject: subject.to_string(),
+                date: now,
+            },
+            flags: vec![Flag::Seen],
+            size: 10,
+            body: None,
+            has_attachments: false,
+            snippet: subject.to_string(),
+            internal_date: now,
+        };
+        store.messages.entry(folder_id).or_default().push(msg);
+        id
     }
 
     fn seed(&self) {
@@ -270,12 +361,20 @@ impl DataSource for InMemoryDataSource {
     }
 
     fn message_body(&self, message: MessageId) -> Option<MessageBody> {
+        self.cached_message_body(message)
+    }
+
+    fn cached_message_body(&self, message: MessageId) -> Option<MessageBody> {
         let store = self.inner.lock().unwrap();
         store.bodies.get(&message).cloned()
     }
 
     fn request_body(&self, message: MessageId) {
         self.body_requests.lock().unwrap().push(message);
+    }
+
+    fn request_message_body(&self, message: MessageId) {
+        self.request_body(message);
     }
 
     fn thread(&self, message: MessageId) -> Vec<Message> {
@@ -344,7 +443,7 @@ impl DataSource for InMemoryDataSource {
     }
 
     fn mark_as_spam(&self, message: MessageId) -> anyhow::Result<()> {
-        let trash_id = self.trash_for(message)?;
+        let junk_id = self.folder_role_for(message, FolderRole::Junk)?;
         {
             let mut store = self.inner.lock().unwrap();
             for msgs in store.messages.values_mut() {
@@ -356,7 +455,21 @@ impl DataSource for InMemoryDataSource {
                 }
             }
         }
-        self.move_message(message, trash_id)
+        self.move_message(message, junk_id)
+    }
+
+    fn mark_as_not_spam(&self, message: MessageId) -> anyhow::Result<()> {
+        let inbox_id = self.folder_role_for(message, FolderRole::Inbox)?;
+        {
+            let mut store = self.inner.lock().unwrap();
+            for msgs in store.messages.values_mut() {
+                if let Some(m) = msgs.iter_mut().find(|m| m.id == message) {
+                    m.flags.retain(|f| f != &Flag::spam());
+                    break;
+                }
+            }
+        }
+        self.move_message(message, inbox_id)
     }
 
     fn empty_trash(&self, folder: FolderId) -> anyhow::Result<()> {
@@ -416,21 +529,21 @@ impl DataSource for InMemoryDataSource {
     }
 
     fn search(&self, query: &str) -> Vec<MessageId> {
-        let q = query.to_lowercase();
-        if q.is_empty() {
-            return Vec::new();
-        }
+        let parsed = imt_core::parse_search_query(query);
         let store = self.inner.lock().unwrap();
         let mut out = Vec::new();
         for msgs in store.messages.values() {
             for m in msgs {
+                if !imt_core::matches_date_bounds(m.internal_date, parsed.after, parsed.before) {
+                    continue;
+                }
                 let hay = format!(
                     "{} {} {}",
                     m.headers.subject,
                     m.headers.from.iter().map(|a| a.format()).collect::<Vec<_>>().join(" "),
                     m.snippet,
                 );
-                if hay.to_lowercase().contains(&q) {
+                if imt_core::matches_search_text(&hay, &parsed.text) {
                     out.push(m.id);
                 }
             }
@@ -503,6 +616,7 @@ fn make_folders(account_id: AccountId) -> Vec<Folder> {
         mk("INBOX", "Inbox", FolderRole::Inbox, 12, 4),
         mk("Sent", "Sent", FolderRole::Sent, 7, 0),
         mk("Drafts", "Drafts", FolderRole::Drafts, 2, 0),
+        mk("Spam", "Spam", FolderRole::Junk, 0, 0),
         mk("Trash", "Trash", FolderRole::Trash, 0, 0),
         mk("Archive", "Archive", FolderRole::Archive, 34, 0),
     ]
@@ -700,7 +814,7 @@ pub fn empty_draft(account_id: AccountId, from: Address) -> Draft {
 mod tests {
     use super::*;
 
-    fn given_sample_inbox_message() -> (InMemoryDataSource, MessageId, FolderId) {
+    fn given_sample_inbox_message() -> (InMemoryDataSource, MessageId, FolderId, FolderId) {
         let ds = InMemoryDataSource::sample();
         let acc = ds.accounts()[0].id;
         let inbox = ds
@@ -709,43 +823,37 @@ mod tests {
             .find(|f| f.role == FolderRole::Inbox)
             .expect("inbox")
             .id;
-        let trash = ds
+        let junk = ds
             .folders(acc)
             .into_iter()
-            .find(|f| f.role == FolderRole::Trash)
-            .expect("trash")
+            .find(|f| f.role == FolderRole::Junk)
+            .expect("junk")
             .id;
         let msg_id = ds.messages(inbox)[0].id;
-        (ds, msg_id, trash)
+        (ds, msg_id, inbox, junk)
     }
 
     #[test]
-    fn mark_as_spam_sets_spam_flag_and_moves_to_trash() {
-        // Given: a selected inbox message and a Trash folder
-        let (ds, msg_id, trash) = given_sample_inbox_message();
+    fn mark_as_spam_sets_spam_flag_and_moves_to_junk() {
+        // Given: a selected inbox message and a Junk folder
+        let (ds, msg_id, _inbox, junk) = given_sample_inbox_message();
 
         // When: mark as spam runs
         ds.mark_as_spam(msg_id).expect("mark as spam");
 
-        // Then: the message has the spam flag and lives in Trash
-        let in_trash = ds
-            .messages(trash)
+        // Then: the message has the spam flag and lives in Junk
+        let in_junk = ds
+            .messages(junk)
             .into_iter()
             .find(|m| m.id == msg_id)
-            .expect("message in trash");
-        assert!(in_trash.is_spam());
+            .expect("message in junk");
+        assert!(in_junk.is_spam());
     }
 
     #[test]
     fn mark_as_spam_spam_flag_is_not_star() {
         // Given: a message marked as spam
-        let (ds, msg_id, trash) = given_sample_inbox_message();
-        let inbox = ds
-            .folders(ds.accounts()[0].id)
-            .into_iter()
-            .find(|f| f.role == FolderRole::Inbox)
-            .unwrap()
-            .id;
+        let (ds, msg_id, inbox, junk) = given_sample_inbox_message();
         let was_flagged = ds
             .messages(inbox)
             .into_iter()
@@ -755,7 +863,7 @@ mod tests {
         ds.mark_as_spam(msg_id).unwrap();
 
         // When: its flags are read
-        let m = ds.messages(trash).into_iter().find(|m| m.id == msg_id).unwrap();
+        let m = ds.messages(junk).into_iter().find(|m| m.id == msg_id).unwrap();
 
         // Then: spam is set and `\Flagged` is unchanged (not implied)
         assert!(m.is_spam());
@@ -763,8 +871,8 @@ mod tests {
     }
 
     #[test]
-    fn mark_as_spam_without_trash_errors_like_delete() {
-        // Given: an account with no Trash folder
+    fn mark_as_spam_without_junk_errors() {
+        // Given: an account with no Junk folder
         let ds = InMemoryDataSource::sample();
         let acc = ds.accounts()[0].id;
         let inbox = ds
@@ -777,17 +885,155 @@ mod tests {
         {
             let mut store = ds.inner.lock().unwrap();
             if let Some(fs) = store.folders.get_mut(&acc) {
-                fs.retain(|f| f.role != FolderRole::Trash);
+                fs.retain(|f| f.role != FolderRole::Junk);
             }
         }
 
         // When: mark as spam runs
-        let err = ds.mark_as_spam(msg_id).expect_err("should fail without trash");
+        let err = ds.mark_as_spam(msg_id).expect_err("should fail without junk");
 
         // Then: an explicit error is returned and the message is not dropped silently
-        assert!(err.to_string().contains("No Trash"));
+        assert!(err.to_string().contains("No Junk"));
         let still = ds.messages(inbox).into_iter().find(|m| m.id == msg_id);
         assert!(still.is_some());
         assert!(!still.unwrap().is_spam());
+    }
+
+    #[test]
+    fn mark_as_not_spam_clears_flag_and_moves_to_inbox() {
+        // Given: a spam message in Junk and an Inbox folder
+        let (ds, msg_id, inbox, junk) = given_sample_inbox_message();
+        ds.mark_as_spam(msg_id).unwrap();
+        assert!(ds.messages(junk).iter().any(|m| m.id == msg_id));
+
+        // When: mark as not spam runs
+        ds.mark_as_not_spam(msg_id).expect("not spam");
+
+        // Then: `$Junk` is cleared and the message lives in Inbox
+        let m = ds
+            .messages(inbox)
+            .into_iter()
+            .find(|m| m.id == msg_id)
+            .expect("message in inbox");
+        assert!(!m.is_spam());
+        assert!(ds.messages(junk).iter().all(|m| m.id != msg_id));
+    }
+
+    #[test]
+    fn mark_as_not_spam_without_inbox_errors() {
+        // Given: an account with no Inbox folder
+        let (ds, msg_id, _inbox, junk) = given_sample_inbox_message();
+        ds.mark_as_spam(msg_id).unwrap();
+        let acc = ds.accounts()[0].id;
+        {
+            let mut store = ds.inner.lock().unwrap();
+            if let Some(fs) = store.folders.get_mut(&acc) {
+                fs.retain(|f| f.role != FolderRole::Inbox);
+            }
+        }
+
+        // When: mark as not spam runs
+        let err = ds.mark_as_not_spam(msg_id).expect_err("should fail without inbox");
+
+        // Then: an explicit error is returned and the message is not dropped silently
+        assert!(err.to_string().contains("No Inbox"));
+        assert!(ds.messages(junk).iter().any(|m| m.id == msg_id && m.is_spam()));
+    }
+
+    #[test]
+    fn search_after_filters_by_local_internal_date() {
+        // Given: two inbox messages straddling a local calendar day
+        use chrono::{Local, NaiveDate, TimeZone};
+        let ds = InMemoryDataSource::sample();
+        let acc = ds.accounts()[0].id;
+        let inbox = ds
+            .folders(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+        let day = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        let day_start = Local
+            .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
+            .single()
+            .unwrap()
+            .with_timezone(&Utc);
+        let kept_id;
+        {
+            let mut store = ds.inner.lock().unwrap();
+            for msgs in store.messages.values_mut() {
+                for m in msgs.iter_mut() {
+                    m.internal_date = day_start - chrono::Duration::days(30);
+                }
+            }
+            let msgs = store.messages.get_mut(&inbox).unwrap();
+            assert!(msgs.len() >= 2);
+            msgs[0].internal_date = day_start - chrono::Duration::seconds(1);
+            msgs[1].internal_date = day_start;
+            kept_id = msgs[1].id;
+        }
+
+        // When: search is after:2024-06-15
+        let ids = ds.search("after:2024-06-15");
+
+        // Then: only the on-or-after message is returned
+        assert_eq!(ids, vec![kept_id]);
+    }
+
+    #[test]
+    fn search_multi_token_requires_all_tokens() {
+        // Given: an inbox message whose subject contains "Invoice" but not "december"
+        let ds = InMemoryDataSource::sample();
+        let acc = ds.accounts()[0].id;
+        let inbox = ds
+            .folders(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+        let hit_id;
+        {
+            let mut store = ds.inner.lock().unwrap();
+            let msgs = store.messages.get_mut(&inbox).unwrap();
+            msgs[0].headers.subject = "Invoice from Alice".into();
+            msgs[0].snippet = "please review".into();
+            hit_id = msgs[0].id;
+            for m in msgs.iter_mut().skip(1) {
+                m.headers.subject = "unrelated".into();
+                m.snippet = "unrelated".into();
+            }
+        }
+
+        // When: search is invoice december
+        let both = ds.search("invoice december");
+        // Then: AND fails
+        assert!(both.is_empty());
+
+        // When: search is invoice alice
+        let either = ds.search("invoice alice");
+        // Then: both tokens match the same message
+        assert_eq!(either, vec![hit_id]);
+    }
+
+    #[test]
+    fn search_after_nope_alone_returns_all() {
+        // Given: sample messages
+        let ds = InMemoryDataSource::sample();
+        let all: usize = ds
+            .accounts()
+            .iter()
+            .map(|a| {
+                ds.folders(a.id)
+                    .into_iter()
+                    .map(|f| ds.messages(f.id).len())
+                    .sum::<usize>()
+            })
+            .sum();
+
+        // When: search is after:nope
+        let ids = ds.search("after:nope");
+
+        // Then: ignored token leaves an unfiltered match set
+        assert_eq!(ids.len(), all);
     }
 }

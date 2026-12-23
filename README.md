@@ -36,7 +36,7 @@ A keyboard-driven terminal email client built in Rust. Reads and sends mail over
 - Real RFC 2177 IDLE push - new mail appears instantly without polling
 - IMAP implicit TLS, STARTTLS, and plain; SMTP with the same three modes
 - Compose, reply, reply-all, and forward with quoted bodies and correct threading headers (`In-Reply-To`, `References`)
-- Full-text search across all cached messages via SQLite FTS5
+- Full-text search across cached messages via SQLite FTS5, with `after:` / `before:` date filters (local calendar days; also `today`, `yesterday`, `Nd` e.g. `7d`). TUI `/` scopes to the selected folder, or all folders of the selected account; list dates use INTERNALDATE (same as the filters). TUI text match is subject/from/snippet; MCP/FTS can include body.
 - Move to folder, delete to Trash, mark as spam (`S`), flag, mark read/unread
 - AI reply drafting in compose (`Ctrl-G`) via a local Claude / Gemini / Codex CLI - generates from the thread, or expands the notes you typed; `Ctrl-T` adds an instruction/context prompt first. Files the model generates (txt/csv/xlsx/pdf/images/zip, ...) are auto-attached to the draft
 
@@ -128,7 +128,7 @@ Global flags: `--db <path>`, `--config <path>`, `--log-file <path>`.
 | `f` | forward |
 | `t` | view conversation thread |
 | `s` | toggle flag (star) |
-| `S` | mark as spam (`$Junk` + move to Trash) |
+| `S` | mark as spam (`$Junk` + move to Junk) |
 | `u` | toggle read/unread |
 | `m` | account manager |
 | `F10` | open the menu bar (arrows/Tab to move, Enter to run, Esc to exit) |
@@ -139,7 +139,7 @@ Global flags: `--db <path>`, `--config <path>`, `--log-file <path>`.
 | `a` | attachment viewer (reader pane) |
 | `A` | add account (onboarding modal) |
 | `F5` / `Ctrl-R` | refresh / resync current folder |
-| `/` | search |
+| `/` | search (folder or account scope; ↑↓ while typing; `after:`/`before:`; Enter keeps, Esc clears) |
 | `i` | info |
 | `?` | help overlay |
 | `q` | quit |
@@ -247,14 +247,14 @@ Restart Claude Desktop - the mail tools appear automatically.
 | `list_folders` | List folders for an account |
 | `list_messages` | List messages in a folder (paginated) |
 | `read_message` | Fetch full body, auto-downloads from IMAP if not cached |
-| `search` | Full-text search via SQLite FTS5 |
+| `search` | Full-text search via SQLite FTS5; supports `after:` / `before:` date tokens |
 | `send` | Send a new email (supports an `attachments` list of file paths) |
 | `reply` | Reply or reply-all to a message (supports an `attachments` list of file paths) |
 | `mark_read` | Mark read or unread |
 | `toggle_flag` | Star / unstar a message |
 | `move_message` | Move to another folder |
 | `delete_message` | Move to Trash |
-| `mark_as_spam` | Set `$Junk` and move to Trash |
+| `mark_as_spam` | Set `$Junk` and move to Junk/Spam |
 
 See [MCP_DOCUMENTATION.md](MCP_DOCUMENTATION.md) for the full protocol reference, parameter schemas, and example agent workflows.
 

@@ -394,7 +394,10 @@ pub struct App {
     pub sidebar_folder_idx: usize,
     /// When true, the sidebar highlight is on the account header (not a folder).
     pub sidebar_on_account: bool,
+    /// Messages shown in the list (may be search-filtered).
     pub messages: Vec<Message>,
+    /// Full current-folder messages (unfiltered).
+    pub all_messages: Vec<Message>,
     pub message_idx: usize,
     /// First visible message index in the list pane (Ratatui table offset).
     pub list_offset: usize,
@@ -474,11 +477,18 @@ pub struct App {
     /// When set, open the selected folder once `ticks` reaches this value
     /// (sidebar navigation debounce).
     folder_open_after_tick: Option<u64>,
-    /// Pending debounced body fetch: `(message_id, fetch_after_tick)`.
-    pending_body_fetch: Option<(imt_core::MessageId, u64)>,
+    /// When set, request IMAP body once `ticks` reaches this value (selection debounce).
+    body_fetch_after_tick: Option<u64>,
+    /// Message id pending a debounced body fetch.
+    body_fetch_pending: Option<imt_core::MessageId>,
+    /// Last message id we actually requested (for retry-after-failure).
+    body_fetch_awaiting: Option<imt_core::MessageId>,
+    /// How many times we have requested `body_fetch_awaiting` this selection.
+    body_fetch_retries: u32,
 }
 
 /// What a sidebar row points at, for mouse hit-testing.
+#[derive(Debug, PartialEq, Eq)]
 enum SidebarTarget {
     /// Account header at this index.
     Account(usize),
@@ -534,8 +544,12 @@ const STATUS_TTL_TICKS: u64 = 48; // ~12 seconds at 250ms tick
 const READ_DELAY_TICKS: u64 = 12; // 3 seconds at 250ms tick
 /// Delay before opening the highlighted sidebar folder (~250ms at 250ms tick).
 const FOLDER_OPEN_DEBOUNCE_TICKS: u64 = 1;
-/// Delay before requesting an uncached message body during navigation (~250ms at 250ms tick).
+/// Delay before requesting IMAP body for the selected message (~250ms at 250ms tick).
 const BODY_FETCH_DEBOUNCE_TICKS: u64 = 1;
+/// Backoff before retrying a body fetch that cleared without a cached body (~2s).
+const BODY_FETCH_RETRY_TICKS: u64 = 8;
+/// Cap automatic retries per selection so permanent failures do not toast forever.
+const BODY_FETCH_MAX_RETRIES: u32 = 3;
 
 /// Attachment viewer modal state.
 pub enum AttachmentViewMode {
@@ -741,6 +755,7 @@ impl App {
             sidebar_folder_idx: initial_folder_idx,
             sidebar_on_account: false,
             messages: Vec::new(),
+            all_messages: Vec::new(),
             message_idx: 0,
             list_offset: 0,
             sidebar_offset: 0,
@@ -784,7 +799,10 @@ impl App {
             thread_state: None,
             current_thread_count: 0,
             folder_open_after_tick: None,
-            pending_body_fetch: None,
+            body_fetch_after_tick: None,
+            body_fetch_pending: None,
+            body_fetch_awaiting: None,
+            body_fetch_retries: 0,
         };
         app.refresh_messages();
         if app.accounts.is_empty() {
@@ -865,6 +883,46 @@ impl App {
     /// The currently selected message, if any.
     pub fn current_message(&self) -> Option<&Message> {
         self.messages.get(self.message_idx)
+    }
+
+    /// Folder name for a list row when browsing an account-wide (cross-folder) corpus.
+    /// `None` when a single folder is selected — the pane title already names it.
+    pub fn list_folder_label(&self, folder_id: FolderId) -> Option<&str> {
+        if !self.sidebar_on_account {
+            return None;
+        }
+        self.accounts
+            .get(self.sidebar_account_idx)?
+            .folders
+            .iter()
+            .find(|f| f.id == folder_id)
+            .map(|f| f.name.as_str())
+    }
+
+    /// Title for the message-list pane (folder name, or account + all folders).
+    pub fn list_pane_title(&self) -> String {
+        let unread = self.messages.iter().filter(|m| m.is_unread()).count();
+        if self.sidebar_on_account {
+            let name = self
+                .current_account()
+                .map(|a| a.display_name.as_str())
+                .unwrap_or("account");
+            return format!(" {name} — all folders ({unread} unread) ");
+        }
+        match self.current_folder() {
+            Some(folder) => {
+                let loading_more = self.data.is_loading_more(folder.id);
+                crate::ui::list::format_list_title(
+                    &folder.name,
+                    unread,
+                    self.all_messages.len(),
+                    folder.message_count as usize,
+                    loading_more,
+                    self.spinner_frame(),
+                )
+            }
+            None => " (no folder) ".to_string(),
+        }
     }
 
     /// Non-blocking check for a finished background AI reply; inserts it at the
@@ -963,17 +1021,92 @@ impl App {
         }
     }
 
-    /// Refresh the message list from the selected folder.
+    /// Refresh the message list from the sidebar scope (folder or whole account).
     pub fn refresh_messages(&mut self) {
-        if let Some(f) = self.current_folder() {
-            let id = f.id;
-            self.messages = self.data.messages(id);
+        self.reload_message_corpus();
+        self.apply_message_filter();
+    }
+
+    /// Messages for the current sidebar selection (folder, or all folders of the account).
+    fn scoped_messages(&self) -> Vec<Message> {
+        if self.sidebar_on_account {
+            let Some(acc) = self.accounts.get(self.sidebar_account_idx) else {
+                return Vec::new();
+            };
+            let mut msgs = Vec::new();
+            for f in &acc.folders {
+                msgs.extend(self.data.messages(f.id));
+            }
+            msgs.sort_by(|a, b| b.internal_date.cmp(&a.internal_date).then_with(|| a.id.0.cmp(&b.id.0)));
+            return msgs;
+        }
+        match self.current_folder() {
+            Some(f) => self.data.messages(f.id),
+            None => Vec::new(),
+        }
+    }
+
+    /// Load `all_messages` from the current sidebar selection.
+    fn reload_message_corpus(&mut self) {
+        self.all_messages = self.scoped_messages();
+    }
+
+    /// True when `/` has an effective filter (text and/or date bounds), including after Enter.
+    pub fn message_filter_active(&self) -> bool {
+        let q = self.search_input.value();
+        if q.is_empty() {
+            return false;
+        }
+        !imt_core::is_empty_search(&imt_core::parse_search_query(q))
+    }
+
+    /// Clear the search query and restore the full scoped corpus.
+    fn clear_message_filter(&mut self) {
+        self.search_input = Input::default();
+        self.search_results.clear();
+        self.apply_message_filter();
+    }
+
+    /// Apply the active search query to `all_messages` → `messages` (scope = corpus).
+    /// Empty query (or only ignored bad tokens) shows the full corpus.
+    /// Keeps the previously selected message when it still appears in the filtered list.
+    fn apply_message_filter(&mut self) {
+        let selected_id = self.current_message().map(|m| m.id);
+        let prev_idx = self.message_idx;
+        let q = self.search_input.value();
+        let parsed = imt_core::parse_search_query(q);
+        if q.is_empty() || imt_core::is_empty_search(&parsed) {
+            self.search_results.clear();
+            self.messages = self.all_messages.clone();
         } else {
-            self.messages.clear();
+            self.messages = self
+                .all_messages
+                .iter()
+                .filter(|m| {
+                    if !imt_core::matches_date_bounds(m.internal_date, parsed.after, parsed.before)
+                    {
+                        return false;
+                    }
+                    let hay = format!(
+                        "{} {} {}",
+                        m.headers.subject,
+                        m.headers
+                            .from
+                            .iter()
+                            .map(|a| a.format())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        m.snippet
+                    );
+                    imt_core::matches_search_text(&hay, &parsed.text)
+                })
+                .cloned()
+                .collect();
+            self.search_results = self.messages.iter().map(|m| m.id).collect();
         }
-        if self.message_idx >= self.messages.len() {
-            self.message_idx = self.messages.len().saturating_sub(1);
-        }
+        self.message_idx = selected_id
+            .and_then(|id| self.messages.iter().position(|m| m.id == id))
+            .unwrap_or_else(|| prev_idx.min(self.messages.len().saturating_sub(1)));
         if self.list_offset > 0 && self.list_offset >= self.messages.len() {
             self.list_offset = self.messages.len().saturating_sub(1);
         }
@@ -1010,78 +1143,125 @@ impl App {
     }
 
     fn refresh_body(&mut self) {
-        self.current_body = self
-            .current_message()
-            .and_then(|m| self.data.message_body(m.id).or_else(|| m.body.clone()));
+        let msg = self.current_message().cloned();
+        self.current_body = msg.as_ref().and_then(|m| {
+            self.data
+                .cached_message_body(m.id)
+                .or_else(|| m.body.clone())
+        });
         self.reader_scroll = 0;
-        let cur = self.current_message().map(|m| m.id);
+        let cur = msg.as_ref().map(|m| m.id);
         self.current_thread_count = cur.map(|id| self.data.thread(id).len()).unwrap_or(0);
-        if self.current_body.is_some() {
-            self.pending_body_fetch = None;
-        } else if let Some(id) = cur {
-            self.schedule_body_fetch(id);
-        } else {
-            self.pending_body_fetch = None;
-        }
-    }
-
-    /// Schedule fetching an uncached message body after a short navigation dwell.
-    fn schedule_body_fetch(&mut self, id: imt_core::MessageId) {
-        self.pending_body_fetch = Some((id, self.ticks.saturating_add(BODY_FETCH_DEBOUNCE_TICKS)));
+        self.reschedule_body_fetch();
     }
 
     /// Immediately request the body for the currently selected message if uncached.
     fn request_current_body_now(&mut self) {
         if self.current_body.is_some() {
-            self.pending_body_fetch = None;
+            self.body_fetch_pending = None;
+            self.body_fetch_after_tick = None;
             return;
         }
         if let Some(id) = self.current_message().map(|m| m.id) {
-            self.pending_body_fetch = None;
-            self.data.request_body(id);
-        }
-    }
-
-    /// Schedule a debounced body fetch for the selected message in Thread view if uncached.
-    fn schedule_thread_selected_body_fetch(&mut self) {
-        let selected_msg = self
-            .thread_state
-            .as_ref()
-            .and_then(|ts| ts.messages.get(ts.selected));
-        match selected_msg {
-            Some(m) if self.data.message_body(m.id).or_else(|| m.body.clone()).is_none() => {
-                let id = m.id;
-                self.schedule_body_fetch(id);
-            }
-            _ => {
-                self.pending_body_fetch = None;
+            self.body_fetch_pending = None;
+            self.body_fetch_after_tick = None;
+            self.data.request_message_body(id);
+            if self.body_fetch_awaiting == Some(id) {
+                self.body_fetch_retries = self.body_fetch_retries.saturating_add(1);
+            } else {
+                self.body_fetch_awaiting = Some(id);
+                self.body_fetch_retries = 1;
             }
         }
     }
 
-    /// Flush a pending debounced body fetch once its dwell tick is reached.
+    /// Fetch body only when the user is viewing a message (list/reader or thread)
+    /// and that selection has no cache.
+    fn reschedule_body_fetch(&mut self) {
+        let want = self.body_fetch_target();
+        match want {
+            Some(id) if self.body_fetch_pending != Some(id) => {
+                if self.body_fetch_awaiting != Some(id) {
+                    self.body_fetch_awaiting = None;
+                    self.body_fetch_retries = 0;
+                }
+                self.body_fetch_pending = Some(id);
+                self.body_fetch_after_tick =
+                    Some(self.ticks.saturating_add(BODY_FETCH_DEBOUNCE_TICKS));
+            }
+            Some(_) => {}
+            None => {
+                self.body_fetch_pending = None;
+                self.body_fetch_after_tick = None;
+                self.body_fetch_awaiting = None;
+                self.body_fetch_retries = 0;
+            }
+        }
+    }
+
+    /// Message id that should get an IMAP body fetch, if any.
+    fn body_fetch_target(&self) -> Option<imt_core::MessageId> {
+        if self.mode == Mode::Thread {
+            let ts = self.thread_state.as_ref()?;
+            let m = ts.messages.get(ts.selected)?;
+            let cached = self
+                .data
+                .cached_message_body(m.id)
+                .or_else(|| m.body.clone());
+            return if cached.is_none() { Some(m.id) } else { None };
+        }
+        if matches!(self.focus, Focus::MessageList | Focus::Reader) && self.current_body.is_none()
+        {
+            return self.current_message().map(|m| m.id);
+        }
+        None
+    }
+
+    /// Fire a pending body fetch once the debounce pause has elapsed.
     fn maybe_request_pending_body(&mut self) {
-        let Some((id, deadline)) = self.pending_body_fetch else {
+        let Some(deadline) = self.body_fetch_after_tick else {
             return;
         };
         if self.ticks < deadline {
             return;
         }
-        self.pending_body_fetch = None;
-        let active_id = if self.mode == Mode::Thread {
-            self.thread_state
-                .as_ref()
-                .and_then(|ts| ts.messages.get(ts.selected))
-                .map(|m| m.id)
-        } else {
-            self.current_message().map(|m| m.id)
+        self.body_fetch_after_tick = None;
+        let Some(id) = self.body_fetch_pending.take() else {
+            return;
         };
-        if active_id != Some(id) {
+        if self.body_fetch_target() != Some(id) {
             return;
         }
-        if self.data.message_body(id).is_none() {
-            self.data.request_body(id);
+        self.data.request_message_body(id);
+        if self.body_fetch_awaiting == Some(id) {
+            self.body_fetch_retries = self.body_fetch_retries.saturating_add(1);
+        } else {
+            self.body_fetch_awaiting = Some(id);
+            self.body_fetch_retries = 1;
         }
+    }
+
+    /// After a fetch cleared without a body, schedule another attempt (capped).
+    fn maybe_rearm_body_fetch(&mut self) {
+        if self.body_fetch_after_tick.is_some() {
+            return;
+        }
+        let Some(id) = self.body_fetch_target() else {
+            self.body_fetch_awaiting = None;
+            self.body_fetch_retries = 0;
+            return;
+        };
+        if self.body_fetch_awaiting != Some(id) {
+            return;
+        }
+        if self.data.is_body_fetch_in_flight(id) {
+            return;
+        }
+        if self.body_fetch_retries >= BODY_FETCH_MAX_RETRIES {
+            return;
+        }
+        self.body_fetch_pending = Some(id);
+        self.body_fetch_after_tick = Some(self.ticks.saturating_add(BODY_FETCH_RETRY_TICKS));
     }
 
     /// Periodic tick (every 250ms). Pulls fresh state from the data source so
@@ -1089,6 +1269,8 @@ impl App {
     pub fn tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
         self.maybe_open_pending_folder();
+        self.maybe_request_pending_body();
+        self.maybe_rearm_body_fetch();
         self.backend_status = self.data.status();
         self.poll_ai_reply();
         // Drain one notification per tick and surface it as a toast.
@@ -1149,32 +1331,38 @@ impl App {
                 self.sidebar_folder_idx = a.folders.len().saturating_sub(1);
             }
         }
+        self.clamp_sidebar_offset();
 
-        if let Some(folder_id) = self.current_folder().map(|f| f.id) {
-            let new_msgs = self.data.messages(folder_id);
-            let len_changed = new_msgs.len() != self.messages.len();
+        {
+            let new_msgs = self.scoped_messages();
+            let len_changed = new_msgs.len() != self.all_messages.len();
             let head_changed = !len_changed
-                && new_msgs.first().map(|m| m.id) != self.messages.first().map(|m| m.id);
+                && new_msgs.first().map(|m| m.id) != self.all_messages.first().map(|m| m.id);
             let flags_changed = !len_changed
                 && !head_changed
                 && new_msgs
                     .iter()
-                    .zip(self.messages.iter())
+                    .zip(self.all_messages.iter())
                     .any(|(a, b)| a.flags != b.flags);
             if len_changed || head_changed || flags_changed {
-                let selected_id = self.current_message().map(|m| m.id);
-                self.messages = new_msgs;
-                self.message_idx = selected_id
-                    .and_then(|id| self.messages.iter().position(|m| m.id == id))
-                    .unwrap_or(0);
+                // `apply_message_filter` keeps selection by id (or near prev idx).
+                self.all_messages = new_msgs;
+                self.apply_message_filter();
             }
         }
 
         if self.current_body.is_none() {
             if let Some(m) = self.current_message() {
-                if let Some(body) = self.data.message_body(m.id).or_else(|| m.body.clone()) {
+                if let Some(body) = self
+                    .data
+                    .cached_message_body(m.id)
+                    .or_else(|| m.body.clone())
+                {
                     self.current_body = Some(body);
-                    self.pending_body_fetch = None;
+                    self.body_fetch_pending = None;
+                    self.body_fetch_after_tick = None;
+                    self.body_fetch_awaiting = None;
+                    self.body_fetch_retries = 0;
                 }
             }
         }
@@ -1386,10 +1574,15 @@ impl App {
     }
 
     fn run_search(&mut self) {
-        let q = self.search_input.value().to_string();
-        self.search_results = self.data.search(&q).into_iter().collect();
-        let n = self.search_results.len();
-        let msg = if n == 0 { "No matches".to_string() } else { format!("{} match{}", n, if n == 1 { "" } else { "es" }) };
+        self.apply_message_filter();
+        let n = self.messages.len();
+        let msg = if self.search_input.value().is_empty() {
+            "Search".to_string()
+        } else if n == 0 {
+            "No matches".to_string()
+        } else {
+            format!("{} match{}", n, if n == 1 { "" } else { "es" })
+        };
         self.set_status(msg);
     }
 
@@ -1422,9 +1615,8 @@ impl App {
             KeyAction::ToggleFlag => self.toggle_flag(),
             KeyAction::MarkRead => self.mark_read(),
             KeyAction::Search => {
+                // Keep the current query so `/` refines a kept filter; Esc clears.
                 self.mode = Mode::Search;
-                self.search_input = Input::default();
-                self.search_results.clear();
                 self.status = "Search".into();
             }
             KeyAction::GotoFolder => {}
@@ -1517,6 +1709,7 @@ impl App {
             KeyAction::CloseThread => {
                 self.thread_state = None;
                 self.mode = Mode::Normal;
+                self.reschedule_body_fetch();
             }
         }
     }
@@ -1535,7 +1728,7 @@ impl App {
         let selected = messages.iter().position(|m| m.id == id).unwrap_or(0);
         self.thread_state = Some(ThreadState { messages, selected, scroll: 0 });
         self.mode = Mode::Thread;
-        self.schedule_thread_selected_body_fetch();
+        self.reschedule_body_fetch();
     }
 
     /// Handle a raw mouse event (drag panes in normal mode, move/resize the
@@ -1677,6 +1870,7 @@ impl App {
                     self.sidebar_on_account = true;
                     self.toggle_account_expanded();
                     self.focus = Focus::Sidebar;
+                    self.refresh_messages();
                 }
                 Some(SidebarTarget::Folder(ai, fi)) => {
                     self.sidebar_account_idx = ai;
@@ -1691,10 +1885,10 @@ impl App {
             }
         } else if Self::rect_contains(self.ui_list, col, row) {
             if let Some(i) = self.message_at_row(row) {
+                // Same path as Enter: account-wide hits switch the sidebar folder.
                 self.message_idx = i;
-                self.focus = Focus::Reader;
-                self.refresh_body();
-                self.request_current_body_now();
+                self.focus = Focus::MessageList;
+                self.open_message();
             }
         } else if Self::rect_contains(self.ui_reader, col, row) {
             self.focus = Focus::Reader;
@@ -1736,17 +1930,40 @@ impl App {
         }
     }
 
+    /// Flat count of account headers + expanded folder rows currently in the sidebar.
+    fn sidebar_visible_row_count(&self) -> usize {
+        self.accounts.iter().fold(0, |n, av| {
+            n + 1 + if av.expanded { av.folders.len() } else { 0 }
+        })
+    }
+
+    /// Keep `sidebar_offset` inside the current flat row range (same idea as `list_offset`).
+    fn clamp_sidebar_offset(&mut self) {
+        let n = self.sidebar_visible_row_count();
+        if self.sidebar_offset > 0 && self.sidebar_offset >= n {
+            self.sidebar_offset = n.saturating_sub(1);
+        }
+    }
+
     /// Map a screen row in the sidebar to an account header or a folder,
     /// mirroring the sidebar renderer's line order and scroll offset.
     fn sidebar_target_at(&self, row: u16) -> Option<SidebarTarget> {
         let inner_top = self.ui_sidebar.y + 1; // inside the top border
-        if row < inner_top {
+        // Bottom border row (and below) is not a target.
+        let inner_bottom = self
+            .ui_sidebar
+            .y
+            .saturating_add(self.ui_sidebar.height.saturating_sub(1));
+        if row < inner_top || row >= inner_bottom {
             return None;
         }
         let mut visible_idx = 0usize;
         let mut r = inner_top;
         for (ai, av) in self.accounts.iter().enumerate() {
             if visible_idx >= self.sidebar_offset {
+                if r >= inner_bottom {
+                    return None;
+                }
                 if row == r {
                     return Some(SidebarTarget::Account(ai));
                 }
@@ -1756,6 +1973,9 @@ impl App {
             if av.expanded {
                 for fi in 0..av.folders.len() {
                     if visible_idx >= self.sidebar_offset {
+                        if r >= inner_bottom {
+                            return None;
+                        }
                         if row == r {
                             return Some(SidebarTarget::Folder(ai, fi));
                         }
@@ -1772,14 +1992,22 @@ impl App {
     /// the optional 2-line snippet rows and the current list scroll offset.
     fn message_at_row(&self, row: u16) -> Option<usize> {
         let inner_top = self.ui_list.y + 1; // inside the top border
-        if row < inner_top {
+        let inner_bottom = self
+            .ui_list
+            .y
+            .saturating_add(self.ui_list.height.saturating_sub(1));
+        if row < inner_top || row >= inner_bottom {
             return None;
         }
         let show_snippet = self.settings.show_snippet;
         let mut r = inner_top;
         for (i, m) in self.messages.iter().enumerate().skip(self.list_offset) {
+            if r >= inner_bottom {
+                break;
+            }
             let h = if show_snippet && !m.snippet.is_empty() { 2 } else { 1 };
-            if row >= r && row < r + h {
+            let end = (r + h).min(inner_bottom);
+            if row >= r && row < end {
                 return Some(i);
             }
             r += h;
@@ -2316,7 +2544,11 @@ impl App {
             let body = self.thread_state.as_ref().and_then(|ts| {
                 ts.messages
                     .get(ts.selected)
-                    .and_then(|m| self.data.message_body(m.id).or_else(|| m.body.clone()))
+                    .and_then(|m| {
+                        self.data
+                            .cached_message_body(m.id)
+                            .or_else(|| m.body.clone())
+                    })
             });
             match body {
                 Some(b) if !b.attachments.is_empty() => (b.attachments, Mode::Thread),
@@ -2531,6 +2763,7 @@ impl App {
             Focus::MessageList => Focus::Reader,
             Focus::Reader => Focus::Sidebar,
         };
+        self.reschedule_body_fetch();
     }
 
     fn focus_prev(&mut self) {
@@ -2558,6 +2791,7 @@ impl App {
             Focus::MessageList => Focus::Sidebar,
             Focus::Reader => Focus::MessageList,
         };
+        self.reschedule_body_fetch();
     }
 
     /// ← : collapse / parent account in sidebar, else previous pane.
@@ -2566,16 +2800,32 @@ impl App {
             Focus::Sidebar => {
                 if !self.sidebar_on_account {
                     self.sidebar_on_account = true;
+                    self.refresh_messages();
                     return;
                 }
-                if let Some(av) = self.accounts.get_mut(self.sidebar_account_idx) {
-                    if av.expanded {
-                        av.expanded = false;
-                    }
+                let collapsed = self
+                    .accounts
+                    .get_mut(self.sidebar_account_idx)
+                    .is_some_and(|av| {
+                        if av.expanded {
+                            av.expanded = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if collapsed {
+                    self.clamp_sidebar_offset();
                 }
             }
-            Focus::MessageList => self.focus = Focus::Sidebar,
-            Focus::Reader => self.focus = Focus::MessageList,
+            Focus::MessageList => {
+                self.focus = Focus::Sidebar;
+                self.reschedule_body_fetch();
+            }
+            Focus::Reader => {
+                self.focus = Focus::MessageList;
+                self.reschedule_body_fetch();
+            }
         }
     }
 
@@ -2595,21 +2845,32 @@ impl App {
                     self.open_selected_folder();
                 }
                 self.focus = Focus::MessageList;
+                self.reschedule_body_fetch();
             }
-            Focus::MessageList => self.focus = Focus::Reader,
+            Focus::MessageList => {
+                self.focus = Focus::Reader;
+                self.reschedule_body_fetch();
+            }
             Focus::Reader => {}
         }
     }
 
     fn move_up(&mut self) {
+        if self.mode == Mode::Search {
+            if self.message_idx > 0 {
+                self.message_idx -= 1;
+                self.refresh_body();
+            }
+            return;
+        }
         if self.mode == Mode::Thread {
             if let Some(t) = self.thread_state.as_mut() {
                 if t.selected > 0 {
                     t.selected -= 1;
                     t.scroll = 0;
+                    self.reschedule_body_fetch();
                 }
             }
-            self.schedule_thread_selected_body_fetch();
             return;
         }
         if self.mode == Mode::HtmlViewer {
@@ -2662,14 +2923,21 @@ impl App {
     }
 
     fn move_down(&mut self) {
+        if self.mode == Mode::Search {
+            if self.message_idx + 1 < self.messages.len() {
+                self.message_idx += 1;
+                self.refresh_body();
+            }
+            return;
+        }
         if self.mode == Mode::Thread {
             if let Some(t) = self.thread_state.as_mut() {
                 if t.selected + 1 < t.messages.len() {
                     t.selected += 1;
                     t.scroll = 0;
+                    self.reschedule_body_fetch();
                 }
             }
-            self.schedule_thread_selected_body_fetch();
             return;
         }
         if self.mode == Mode::HtmlViewer {
@@ -2736,9 +3004,9 @@ impl App {
                 self.sidebar_folder_idx = prev.folders.len() - 1;
                 self.schedule_open_selected_folder();
             } else {
-                // Previous account header: align list with that account's first folder.
+                // Previous account header: load that account's combined corpus.
                 self.sidebar_folder_idx = 0;
-                self.schedule_open_selected_folder();
+                self.refresh_messages();
             }
             return;
         }
@@ -2747,6 +3015,7 @@ impl App {
             self.schedule_open_selected_folder();
         } else {
             self.sidebar_on_account = true;
+            self.refresh_messages();
         }
     }
 
@@ -2770,7 +3039,7 @@ impl App {
                 self.sidebar_account_idx += 1;
                 self.sidebar_on_account = true;
                 self.sidebar_folder_idx = 0;
-                self.schedule_open_selected_folder();
+                self.refresh_messages();
             }
             return;
         }
@@ -2786,11 +3055,20 @@ impl App {
             self.sidebar_account_idx += 1;
             self.sidebar_on_account = true;
             self.sidebar_folder_idx = 0;
-            self.schedule_open_selected_folder();
+            self.refresh_messages();
         }
     }
 
     fn page(&mut self, delta: i32) {
+        if self.mode == Mode::Search {
+            let new = (self.message_idx as i32 + delta)
+                .clamp(0, self.messages.len().saturating_sub(1) as i32) as usize;
+            if new != self.message_idx {
+                self.message_idx = new;
+                self.refresh_body();
+            }
+            return;
+        }
         if self.mode == Mode::Thread {
             if let Some(t) = self.thread_state.as_mut() {
                 if delta < 0 {
@@ -2857,11 +3135,12 @@ impl App {
 
     fn open_message(&mut self) {
         if self.mode == Mode::Search {
-            if let Some(first) = self.messages.iter().position(|m| self.search_results.contains(&m.id)) {
-                self.message_idx = first;
+            // Keep the filtered list; leave search editing mode.
+            self.mode = Mode::Normal;
+            if self.current_message().is_some() {
+                self.focus = Focus::MessageList;
                 self.refresh_body();
             }
-            self.mode = Mode::Normal;
             return;
         }
         if self.focus == Focus::Sidebar {
@@ -2873,23 +3152,61 @@ impl App {
             }
             return;
         }
-        if self.current_message().is_some() {
+        if let Some(m) = self.current_message() {
+            let folder_id = m.folder_id;
+            let msg_id = m.id;
+            // Account-wide (or cross-folder) hits: land the sidebar on the message's folder.
+            if self.sidebar_on_account
+                || self.current_folder().map(|f| f.id) != Some(folder_id)
+            {
+                self.select_sidebar_folder(folder_id);
+                self.refresh_messages();
+                if let Some(idx) = self.messages.iter().position(|m| m.id == msg_id) {
+                    self.message_idx = idx;
+                }
+            }
             self.focus = Focus::Reader;
             self.refresh_body();
             self.request_current_body_now();
         }
     }
 
+    /// Point the sidebar at `folder_id` within the current account (clears account-header cursor).
+    fn select_sidebar_folder(&mut self, folder_id: FolderId) {
+        let Some(acc) = self.accounts.get(self.sidebar_account_idx) else {
+            return;
+        };
+        let Some(idx) = acc.folders.iter().position(|f| f.id == folder_id) else {
+            return;
+        };
+        self.sidebar_on_account = false;
+        self.sidebar_folder_idx = idx;
+        self.clamp_sidebar_offset();
+    }
+
     fn toggle_account_expanded(&mut self) {
         if let Some(av) = self.accounts.get_mut(self.sidebar_account_idx) {
             av.expanded = !av.expanded;
         }
+        self.clamp_sidebar_offset();
     }
 
     fn back_to_list(&mut self) {
-        match self.focus {
-            Focus::Reader => self.focus = Focus::MessageList,
-            _ => {}
+        if self.mode == Mode::Search {
+            self.clear_message_filter();
+            self.mode = Mode::Normal;
+            self.clear_status();
+            return;
+        }
+        // Reader: Esc returns to the list first (filter stays until another Esc).
+        if self.focus == Focus::Reader {
+            self.focus = Focus::MessageList;
+            return;
+        }
+        // Message list (or sidebar) with a kept filter: Esc clears it.
+        if self.message_filter_active() {
+            self.clear_message_filter();
+            self.clear_status();
         }
     }
 
@@ -2914,7 +3231,7 @@ impl App {
         };
         match self.data.mark_as_spam(id) {
             Ok(()) => {
-                self.set_status("Marked as spam → Trash");
+                self.set_status("Marked as spam → Junk");
                 self.refresh_messages();
             }
             Err(e) => self.set_status(format!("Mark as spam failed: {e}")),
@@ -3142,12 +3459,19 @@ mod mouse_tests {
     fn sidebar_rows_map_to_account_then_folders() {
         let mut a = app();
         a.ui_sidebar = Rect { x: 0, y: 0, width: 24, height: 20 };
+        let folder_n = a.accounts[0].folders.len();
         // Account 0 is expanded by default; row y+1 is its header.
         assert!(matches!(a.sidebar_target_at(1), Some(SidebarTarget::Account(0))));
         assert!(matches!(a.sidebar_target_at(2), Some(SidebarTarget::Folder(0, 0))));
-        assert!(matches!(a.sidebar_target_at(6), Some(SidebarTarget::Folder(0, 4))));
-        // After account 0's five folders comes account 1's header.
-        assert!(matches!(a.sidebar_target_at(7), Some(SidebarTarget::Account(1))));
+        assert_eq!(
+            a.sidebar_target_at(1 + folder_n as u16),
+            Some(SidebarTarget::Folder(0, folder_n - 1))
+        );
+        // After account 0's folders comes account 1's header.
+        assert_eq!(
+            a.sidebar_target_at(2 + folder_n as u16),
+            Some(SidebarTarget::Account(1))
+        );
         // Above the inner area there is nothing.
         assert!(a.sidebar_target_at(0).is_none());
     }
@@ -3157,7 +3481,7 @@ mod mouse_tests {
         // Given: sidebar with sidebar_offset past 0
         let mut a = app();
         a.ui_sidebar = Rect { x: 0, y: 0, width: 24, height: 20 };
-        // Flat rows: Acc0, F0..F4, Acc1, ... — offset 3 → first visible is Folder(0, 2)
+        // Flat rows: Acc0, F0.., Acc1, ... — offset 3 → first visible is Folder(0, 2)
         a.sidebar_offset = 3;
 
         // When: sidebar_target_at is asked for the first inner row
@@ -3179,6 +3503,55 @@ mod mouse_tests {
 
         // Then: it returns None
         assert!(hit.is_none());
+    }
+
+    #[test]
+    fn sidebar_bottom_border_does_not_map_to_a_row() {
+        // Given: short sidebar with more rows than fit in the inner area
+        let mut a = app();
+        // height 5 → top border 0, inner 1..=3, bottom border 4
+        a.ui_sidebar = Rect { x: 0, y: 0, width: 24, height: 5 };
+        a.sidebar_offset = 0;
+
+        // When: hit-testing the bottom border
+        let hit = a.sidebar_target_at(4);
+
+        // Then: nothing (must not map to Folder(0, 2))
+        assert!(hit.is_none());
+    }
+
+    #[test]
+    fn list_bottom_border_does_not_map_to_a_message() {
+        // Given: short list pane with show_snippet off
+        let mut a = app();
+        a.settings.show_snippet = false;
+        a.ui_list = Rect { x: 0, y: 0, width: 40, height: 5 };
+        a.list_offset = 0;
+        assert!(a.messages.len() > 3, "sample inbox needs enough rows");
+
+        // When: hit-testing the bottom border
+        let hit = a.message_at_row(4);
+
+        // Then: nothing
+        assert_eq!(hit, None);
+    }
+
+    #[test]
+    fn collapsing_account_clamps_sidebar_offset() {
+        // Given: expanded account 0 and an offset past the collapsed row count
+        let mut a = app();
+        assert!(a.accounts[0].expanded);
+        a.sidebar_account_idx = 0;
+        a.sidebar_on_account = true;
+        a.sidebar_offset = 20;
+
+        // When: the account is collapsed
+        a.toggle_account_expanded();
+
+        // Then: offset fits the remaining flat rows (two account headers)
+        assert!(!a.accounts[0].expanded);
+        assert!(a.sidebar_offset < a.sidebar_visible_row_count());
+        assert!(a.sidebar_offset <= 1);
     }
 
     #[test]
@@ -3548,6 +3921,189 @@ mod auto_refresh_current_folder_tests {
 }
 
 #[cfg(test)]
+mod body_fetch_hygiene_tests {
+    use super::*;
+    use crate::data::InMemoryDataSource;
+    use crate::keymap::{Focus, KeyAction};
+    use std::sync::Arc;
+
+    fn bodyless_app() -> (App, InMemoryDataSource) {
+        let ds = InMemoryDataSource::sample();
+        ds.strip_bodies_for_tests();
+        let a = App::new(Arc::new(ds.clone()));
+        (a, ds)
+    }
+
+    fn await_body_fetch_debounce(a: &mut App) {
+        for _ in 0..=BODY_FETCH_DEBOUNCE_TICKS {
+            a.tick();
+        }
+    }
+
+    #[test]
+    fn sidebar_focus_does_not_request_body_fetch() {
+        // Given: sidebar focus and a folder whose selected message has no cached body
+        let (mut a, ds) = bodyless_app();
+        a.focus = Focus::Sidebar;
+        a.sidebar_account_idx = 0;
+        a.sidebar_on_account = false;
+        a.sidebar_folder_idx = 0;
+        let _ = ds.take_body_requests();
+
+        // When: the folder is opened / messages refreshed
+        a.open_selected_folder();
+        await_body_fetch_debounce(&mut a);
+
+        // Then: no IMAP body fetch is requested
+        assert!(
+            ds.take_body_requests().is_empty(),
+            "sidebar must not request body fetch"
+        );
+    }
+
+    #[test]
+    fn list_focus_requests_body_for_selected_message() {
+        // Given: message list focus and a selected message with no cached body
+        let (mut a, ds) = bodyless_app();
+        a.focus = Focus::MessageList;
+        a.refresh_body();
+        let selected = a.current_message().expect("sample inbox has messages").id;
+        let _ = ds.take_body_requests();
+        a.reschedule_body_fetch();
+
+        // When: body is refreshed / debounce elapses
+        await_body_fetch_debounce(&mut a);
+
+        // Then: an IMAP body fetch is requested for that message
+        assert_eq!(ds.take_body_requests(), vec![selected]);
+    }
+
+    #[test]
+    fn body_fetch_debounce_only_fetches_final_selection() {
+        // Given: message list focus
+        let (mut a, ds) = bodyless_app();
+        a.focus = Focus::MessageList;
+        a.refresh_messages();
+        assert!(a.messages.len() >= 3, "need several messages to skim");
+        let _ = ds.take_body_requests();
+
+        // When: the selection moves across several messages before debounce elapses, then settles
+        a.dispatch(KeyAction::Down);
+        a.dispatch(KeyAction::Down);
+        let final_id = a.current_message().expect("selected").id;
+        await_body_fetch_debounce(&mut a);
+
+        // Then: only the final message gets a body fetch request
+        assert_eq!(ds.take_body_requests(), vec![final_id]);
+    }
+
+    fn thread_app_with_messages(n: usize) -> (App, InMemoryDataSource, Vec<imt_core::MessageId>) {
+        let (mut a, ds) = bodyless_app();
+        a.refresh_messages();
+        assert!(a.messages.len() >= n, "need at least {n} messages");
+        let msgs: Vec<_> = a.messages.iter().take(n).cloned().collect();
+        let ids: Vec<_> = msgs.iter().map(|m| m.id).collect();
+        a.thread_state = Some(ThreadState {
+            messages: msgs,
+            selected: 0,
+            scroll: 0,
+        });
+        a.mode = Mode::Thread;
+        (a, ds, ids)
+    }
+
+    #[test]
+    fn thread_open_requests_body_for_selected_message() {
+        // Given: conversation view; list focus would not apply (sidebar) and
+        // the thread selection is not the list's current row
+        let (mut a, ds, ids) = thread_app_with_messages(2);
+        a.focus = Focus::Sidebar;
+        a.message_idx = 0;
+        if let Some(t) = a.thread_state.as_mut() {
+            t.selected = 1;
+        }
+        let _ = ds.take_body_requests();
+        a.reschedule_body_fetch();
+
+        // When: debounce elapses
+        await_body_fetch_debounce(&mut a);
+
+        // Then: IMAP body is requested for the selected thread message
+        assert_eq!(ds.take_body_requests(), vec![ids[1]]);
+    }
+
+    #[test]
+    fn thread_skim_debounce_only_fetches_final_selection() {
+        // Given: conversation view with several messages (sidebar focus so
+        // only the thread path may request bodies)
+        let (mut a, ds, ids) = thread_app_with_messages(3);
+        a.focus = Focus::Sidebar;
+        let _ = ds.take_body_requests();
+
+        // When: selection moves across members before debounce elapses, then settles
+        a.dispatch(KeyAction::Down);
+        a.dispatch(KeyAction::Down);
+        await_body_fetch_debounce(&mut a);
+
+        // Then: only the final selected member is fetched
+        assert_eq!(ds.take_body_requests(), vec![ids[2]]);
+    }
+
+    fn await_body_fetch_retry(a: &mut App) {
+        for _ in 0..=BODY_FETCH_RETRY_TICKS {
+            a.tick();
+        }
+    }
+
+    #[test]
+    fn body_fetch_retries_after_failed_request_without_selection_change() {
+        // Given: list focus, body missing, first fetch already fired (and "failed"
+        // — still no cache; in-memory source never fills the body)
+        let (mut a, ds) = bodyless_app();
+        a.focus = Focus::MessageList;
+        a.refresh_body();
+        let selected = a.current_message().expect("sample").id;
+        let _ = ds.take_body_requests();
+        a.reschedule_body_fetch();
+        await_body_fetch_debounce(&mut a);
+        assert_eq!(ds.take_body_requests(), vec![selected]);
+
+        // When: selection stays the same and the retry interval elapses
+        await_body_fetch_retry(&mut a);
+
+        // Then: another IMAP body fetch is requested for the same message
+        assert_eq!(ds.take_body_requests(), vec![selected]);
+    }
+
+    #[test]
+    fn returning_from_sidebar_rearms_body_fetch_for_same_message() {
+        // Given: list focus scheduled a body fetch, then focus moved to sidebar
+        // before the debounce deadline
+        let (mut a, ds) = bodyless_app();
+        a.focus = Focus::MessageList;
+        a.refresh_body();
+        let selected = a.current_message().expect("sample").id;
+        let _ = ds.take_body_requests();
+        a.reschedule_body_fetch();
+        a.dispatch(KeyAction::PaneLeft); // MessageList → Sidebar
+        assert_eq!(a.focus, Focus::Sidebar);
+        await_body_fetch_debounce(&mut a);
+        assert!(
+            ds.take_body_requests().is_empty(),
+            "sidebar must not fire the pending list fetch"
+        );
+
+        // When: focus returns to the message list without changing selection
+        a.dispatch(KeyAction::PaneRight); // Sidebar → MessageList
+        assert_eq!(a.focus, Focus::MessageList);
+        await_body_fetch_debounce(&mut a);
+
+        // Then: body fetch is requested for the same message
+        assert_eq!(ds.take_body_requests(), vec![selected]);
+    }
+}
+
+#[cfg(test)]
 mod folder_open_debounce_tests {
     use super::*;
     use crate::data::InMemoryDataSource;
@@ -3872,7 +4428,7 @@ mod body_fetch_debounce_tests {
 
         let selected_id = app.current_message().expect("selected message").id;
         then_body_requests_equal(&ds, &[selected_id]);
-        assert!(app.pending_body_fetch.is_none());
+        assert!(app.body_fetch_pending.is_none());
     }
 
     #[test]
@@ -3889,5 +4445,587 @@ mod body_fetch_debounce_tests {
 
         assert!(app.current_body.is_some());
         then_body_requests_equal(&ds, &[]);
+    }
+}
+
+#[cfg(test)]
+mod search_list_filter_tests {
+    use super::*;
+    use crate::data::InMemoryDataSource;
+    use crate::keymap::{Focus, KeyAction, Mode};
+    use imt_core::FolderRole;
+    use std::sync::Arc;
+    use tui_input::Input;
+
+    fn app() -> App {
+        App::new(Arc::new(InMemoryDataSource::sample()))
+    }
+
+    /// Account header selected; unique subject inserted in Sent. Returns (app, sent folder, message id).
+    fn app_account_with_sent(unique: &str) -> (App, imt_core::Folder, imt_core::MessageId) {
+        let ds = InMemoryDataSource::sample();
+        let acc = ds.accounts()[0].id;
+        let sent = ds
+            .folders(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Sent)
+            .unwrap();
+        let id = ds.insert_test_message(sent.id, unique);
+        let mut a = App::new(Arc::new(ds));
+        a.sidebar_on_account = true;
+        a.sidebar_account_idx = 0;
+        a.refresh_messages();
+        (a, sent, id)
+    }
+
+    fn activate_search(a: &mut App, query: &str) {
+        a.dispatch(KeyAction::Search);
+        a.search_input = Input::new(query.to_string());
+        a.run_search();
+    }
+
+    #[test]
+    fn search_filters_list_to_matches_only() {
+        // Given: a folder with some messages matching a query and some that do not
+        let mut a = app();
+        let full_len = a.messages.len();
+        assert!(full_len > 1, "sample inbox needs multiple messages");
+        let needle = a.messages[0].headers.subject.clone();
+        assert!(
+            a.messages.iter().any(|m| m.headers.subject != needle),
+            "need at least one non-matching subject"
+        );
+
+        // When: the user runs / search with that query
+        activate_search(&mut a, &needle);
+
+        // Then: the message list shows only the matching messages
+        assert!(!a.messages.is_empty());
+        assert!(a.messages.len() < full_len);
+        assert!(a.messages.iter().all(|m| {
+            format!(
+                "{} {} {}",
+                m.headers.subject,
+                m.headers
+                    .from
+                    .iter()
+                    .map(|x| x.format())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                m.snippet
+            )
+            .to_lowercase()
+            .contains(&needle.to_lowercase())
+        }));
+    }
+
+    #[test]
+    fn jk_moves_only_among_filtered_rows() {
+        // Given: Enter kept a filter with at least two hits; Normal mode on the list
+        let mut a = app();
+        a.focus = Focus::MessageList;
+        activate_search(&mut a, "a");
+        assert!(a.messages.len() >= 2, "need at least two filtered hits");
+        a.dispatch(KeyAction::OpenMessage); // Enter: keep filter
+        assert_eq!(a.mode, Mode::Normal);
+        let filtered_len = a.messages.len();
+        a.message_idx = 0;
+
+        // When: the user presses j then k (Down/Up in Normal)
+        a.dispatch(KeyAction::Down);
+        assert_eq!(a.message_idx, 1);
+        a.dispatch(KeyAction::Up);
+
+        // Then: selection moves only among the visible matching rows
+        assert_eq!(a.message_idx, 0);
+        assert_eq!(a.messages.len(), filtered_len);
+        a.message_idx = filtered_len - 1;
+        a.dispatch(KeyAction::Down);
+        assert_eq!(a.message_idx, filtered_len - 1, "cannot move past last filtered row");
+    }
+
+    #[test]
+    fn esc_after_enter_clears_kept_filter() {
+        // Given: Enter left Normal mode with an active filter
+        let mut a = app();
+        a.focus = Focus::MessageList;
+        let full_len = a.all_messages.len();
+        let needle = a.all_messages[0].headers.subject.clone();
+        activate_search(&mut a, &needle);
+        a.dispatch(KeyAction::OpenMessage);
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.message_filter_active());
+        assert!(a.messages.len() < full_len);
+
+        // When: Esc on the message list
+        a.dispatch(KeyAction::BackToList);
+
+        // Then: filter clears and the full corpus returns
+        assert!(!a.message_filter_active());
+        assert!(a.search_input.value().is_empty());
+        assert_eq!(a.messages.len(), full_len);
+    }
+
+    #[test]
+    fn slash_prefills_kept_filter_for_refine() {
+        // Given: a kept filter after Enter
+        let mut a = app();
+        activate_search(&mut a, "invoice");
+        a.dispatch(KeyAction::OpenMessage);
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.search_input.value(), "invoice");
+
+        // When: pressing / again
+        a.dispatch(KeyAction::Search);
+
+        // Then: search mode reopens with the same query (refine, do not wipe)
+        assert_eq!(a.mode, Mode::Search);
+        assert_eq!(a.search_input.value(), "invoice");
+        assert!(a.message_filter_active());
+    }
+
+    #[test]
+    fn typing_filter_keeps_selected_message_when_still_matching() {
+        // Given: a selected message whose subject is a unique needle
+        let mut a = app();
+        let needle = a.messages[0].headers.subject.clone();
+        let id = a.messages[0].id;
+        a.message_idx = 0;
+
+        // When: the user filters to that subject
+        activate_search(&mut a, &needle);
+
+        // Then: the same message stays selected if it still matches
+        assert_eq!(a.current_message().map(|m| m.id), Some(id));
+    }
+
+    #[test]
+    fn landing_on_account_header_loads_account_corpus() {
+        // Given: Inbox selected (folder corpus)
+        let ds = InMemoryDataSource::sample();
+        let acc = ds.accounts()[0].id;
+        let sent = ds
+            .folders(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Sent)
+            .unwrap();
+        ds.insert_test_message(sent.id, "OnlyInSentForAccountLandXYZ");
+        let mut a = App::new(Arc::new(ds));
+        a.sidebar_on_account = false;
+        a.sidebar_folder_idx = a.accounts[0]
+            .folders
+            .iter()
+            .position(|f| f.role == FolderRole::Inbox)
+            .unwrap();
+        a.refresh_messages();
+        let folder_len = a.messages.len();
+
+        // When: sidebar moves up onto the account header
+        a.focus = Focus::Sidebar;
+        a.dispatch(KeyAction::Up);
+
+        // Then: corpus is account-wide immediately (includes Sent)
+        assert!(a.sidebar_on_account);
+        assert!(a.messages.len() > folder_len);
+        assert!(a
+            .messages
+            .iter()
+            .any(|m| m.headers.subject.contains("OnlyInSentForAccountLandXYZ")));
+    }
+
+    #[test]
+    fn after_date_operator_filters_list() {
+        // Given: inbox messages straddling a local calendar day
+        use chrono::{Local, NaiveDate, TimeZone, Utc};
+        let ds = InMemoryDataSource::sample();
+        let acc = ds.accounts()[0].id;
+        let inbox = ds
+            .folders(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+        let day = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        let day_start = Local
+            .from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc);
+        let ids: Vec<_> = {
+            let msgs = ds.messages(inbox);
+            assert!(msgs.len() >= 2);
+            msgs.iter().map(|m| m.id).collect()
+        };
+        for id in &ids {
+            ds.set_test_internal_date(*id, day_start - chrono::Duration::days(30));
+        }
+        ds.set_test_internal_date(ids[0], day_start - chrono::Duration::seconds(1));
+        ds.set_test_internal_date(ids[1], day_start);
+        let kept = ids[1];
+        let mut a = App::new(Arc::new(ds));
+        a.sidebar_folder_idx = a.accounts[0]
+            .folders
+            .iter()
+            .position(|f| f.role == FolderRole::Inbox)
+            .unwrap();
+        a.refresh_messages();
+
+        // When: / search uses after:2024-06-15
+        activate_search(&mut a, "after:2024-06-15");
+
+        // Then: only the on-or-after message remains in the list
+        assert_eq!(a.messages.len(), 1);
+        assert_eq!(a.messages[0].id, kept);
+    }
+
+    #[test]
+    fn esc_restores_full_folder_list() {
+        // Given: a filtered search list showing a subset of the folder
+        let mut a = app();
+        let full_len = a.all_messages.len();
+        let needle = a.all_messages[0].headers.subject.clone();
+        activate_search(&mut a, &needle);
+        assert!(a.messages.len() < full_len);
+
+        // When: the user clears or cancels search (Esc)
+        a.dispatch(KeyAction::BackToList);
+
+        // Then: the full folder message list is shown again
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.messages.len(), full_len);
+        assert!(a.search_input.value().is_empty());
+    }
+
+    #[test]
+    fn esc_on_account_search_restores_account_corpus() {
+        // Given: account-scoped search filtered to one Sent hit
+        let (mut a, _, _) = app_account_with_sent("EscRestoresAccountXYZ");
+        let full_len = a.all_messages.len();
+        activate_search(&mut a, "EscRestoresAccountXYZ");
+        assert_eq!(a.messages.len(), 1);
+        assert!(full_len > 1);
+
+        // When: Esc clears search
+        a.dispatch(KeyAction::BackToList);
+
+        // Then: full account corpus is back; still on the account header
+        assert_eq!(a.mode, Mode::Normal);
+        assert!(a.sidebar_on_account);
+        assert_eq!(a.messages.len(), full_len);
+        assert!(a.search_input.value().is_empty());
+    }
+
+    #[test]
+    fn empty_query_shows_full_list() {
+        // Given: search mode open with an empty query
+        let mut a = app();
+        let full_len = a.messages.len();
+        a.dispatch(KeyAction::Search);
+
+        // When: the list is shown (empty query)
+        a.run_search();
+
+        // Then: all folder messages remain visible
+        assert_eq!(a.messages.len(), full_len);
+    }
+
+    #[test]
+    fn no_matches_shows_empty_list() {
+        // Given: a folder with messages and a query that matches none
+        let mut a = app();
+        assert!(!a.messages.is_empty());
+
+        // When: the user runs that search
+        activate_search(&mut a, "zzznomatchzzz");
+
+        // Then: the message list is empty and j/k do not select a hidden message
+        assert!(a.messages.is_empty());
+        assert!(a.current_message().is_none());
+        a.focus = Focus::MessageList;
+        a.dispatch(KeyAction::Down);
+        assert!(a.current_message().is_none());
+    }
+
+    #[test]
+    fn enter_keeps_filtered_list() {
+        // Given: an active filtered search with matches
+        let mut a = app();
+        let needle = a.messages[0].headers.subject.clone();
+        activate_search(&mut a, &needle);
+        let filtered_len = a.messages.len();
+        assert!(filtered_len > 0);
+
+        // When: the user presses Enter
+        a.dispatch(KeyAction::OpenMessage);
+
+        // Then: leave search mode without restoring the full unfiltered list
+        assert_eq!(a.mode, Mode::Normal);
+        assert_eq!(a.messages.len(), filtered_len);
+    }
+
+    #[test]
+    fn arrows_move_selection_while_search_mode_active() {
+        // Given: search mode still open with at least two filtered hits
+        let mut a = app();
+        activate_search(&mut a, "a");
+        assert!(a.messages.len() >= 2);
+        assert_eq!(a.mode, Mode::Search);
+        a.message_idx = 0;
+        let q = a.search_input.value().to_string();
+
+        // When: Down then Up while still in search mode
+        a.dispatch(KeyAction::Down);
+        assert_eq!(a.message_idx, 1);
+        assert_eq!(a.mode, Mode::Search);
+        a.dispatch(KeyAction::Up);
+
+        // Then: selection moves among hits without leaving search or changing the query
+        assert_eq!(a.message_idx, 0);
+        assert_eq!(a.mode, Mode::Search);
+        assert_eq!(a.search_input.value(), q);
+    }
+
+    #[test]
+    fn folder_search_ignores_hits_only_in_other_folders() {
+        // Given: Inbox selected; a unique subject exists only in Sent
+        let ds = InMemoryDataSource::sample();
+        let acc = ds.accounts()[0].id;
+        let sent = ds
+            .folders(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Sent)
+            .unwrap();
+        let unique = "UniqueSentOnlySubjectXYZ";
+        ds.insert_test_message(sent.id, unique);
+        let mut a = App::new(Arc::new(ds));
+        a.sidebar_on_account = false;
+        a.sidebar_folder_idx = a.accounts[0]
+            .folders
+            .iter()
+            .position(|f| f.role == FolderRole::Inbox)
+            .unwrap();
+        a.refresh_messages();
+        assert!(a.messages.iter().all(|m| !m.headers.subject.contains(unique)));
+
+        // When: searching that subject from Inbox
+        activate_search(&mut a, unique);
+
+        // Then: Inbox list stays empty (hit is not in this folder)
+        assert!(a.messages.is_empty());
+        assert!(a.search_results.is_empty());
+    }
+
+    #[test]
+    fn account_search_includes_hits_from_all_folders() {
+        // Given: account header selected; unique subject only in Sent
+        let unique = "UniqueAccountWideSubjectXYZ";
+        let (mut a, sent, sent_id) = app_account_with_sent(unique);
+
+        // When: searching that subject with the account selected
+        activate_search(&mut a, unique);
+
+        // Then: the hit appears even though it is not in Inbox
+        assert_eq!(a.messages.len(), 1);
+        assert_eq!(a.messages[0].id, sent_id);
+        assert_eq!(a.messages[0].folder_id, sent.id);
+    }
+
+    #[test]
+    fn account_search_exposes_folder_label_on_hits() {
+        // Given: account-scoped search with a hit in Sent
+        let unique = "UniqueFolderLabelSubjectXYZ";
+        let (mut a, sent, _) = app_account_with_sent(unique);
+        activate_search(&mut a, unique);
+        assert_eq!(a.messages.len(), 1);
+
+        // When: asking for the list folder label of the hit
+        let label = a.list_folder_label(a.messages[0].folder_id);
+
+        // Then: the Sent folder name is shown (so mixed hits are unambiguous)
+        assert_eq!(label.as_deref(), Some(sent.name.as_str()));
+    }
+
+    #[test]
+    fn tick_keeps_account_wide_corpus_on_account_header() {
+        // Given: account header selected; Inbox + Sent both have mail
+        let (mut a, _, _) = app_account_with_sent("TickKeepsSentMsg");
+        let before = a.all_messages.len();
+        let folder_ids: std::collections::HashSet<_> =
+            a.all_messages.iter().map(|m| m.folder_id).collect();
+        assert!(folder_ids.len() > 1, "need hits in more than one folder");
+
+        // When: a tick refreshes from the data source
+        a.tick();
+
+        // Then: corpus stays account-wide (not collapsed to the under-cursor folder)
+        assert_eq!(a.all_messages.len(), before);
+        let after_folders: std::collections::HashSet<_> =
+            a.all_messages.iter().map(|m| m.folder_id).collect();
+        assert_eq!(after_folders, folder_ids);
+    }
+
+    #[test]
+    fn account_scoped_list_title_names_the_account() {
+        // Given: sidebar on the account header with messages loaded
+        let mut a = app();
+        a.sidebar_on_account = true;
+        a.sidebar_account_idx = 0;
+        a.refresh_messages();
+        let account_name = a.accounts[0].account.display_name.clone();
+
+        // When: asking for the list pane title
+        let title = a.list_pane_title();
+
+        // Then: it names the account and signals all-folders scope
+        assert!(
+            title.contains(&account_name),
+            "title={title:?} should include account {account_name:?}"
+        );
+        assert!(
+            title.to_lowercase().contains("all"),
+            "title={title:?} should signal account-wide scope"
+        );
+    }
+
+    #[test]
+    fn opening_account_search_hit_switches_to_message_folder() {
+        // Given: account search hit in Sent, selected, left search mode (filter kept)
+        let unique = "UniqueOpenSwitchSubjectXYZ";
+        let (mut a, sent, sent_id) = app_account_with_sent(unique);
+        activate_search(&mut a, unique);
+        a.mode = Mode::Normal;
+        a.focus = Focus::MessageList;
+        a.message_idx = 0;
+        assert_eq!(a.messages[0].id, sent_id);
+
+        // When: opening the message
+        a.dispatch(KeyAction::OpenMessage);
+
+        // Then: sidebar lands on Sent; reader opens; selection kept
+        assert!(!a.sidebar_on_account);
+        assert_eq!(a.current_folder().map(|f| f.id), Some(sent.id));
+        assert_eq!(a.focus, Focus::Reader);
+        assert_eq!(a.current_message().map(|m| m.id), Some(sent_id));
+    }
+
+    #[test]
+    fn mouse_open_account_hit_switches_to_message_folder() {
+        // Given: account-wide list with a Sent hit selected (filter kept after Enter)
+        use ratatui::layout::Rect;
+        let unique = "UniqueMouseOpenSwitchXYZ";
+        let (mut a, sent, sent_id) = app_account_with_sent(unique);
+        activate_search(&mut a, unique);
+        a.mode = Mode::Normal;
+        a.message_idx = 0;
+        a.settings.show_snippet = false;
+        a.ui_list = Rect {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 20,
+        };
+        assert_eq!(a.messages[0].id, sent_id);
+        assert!(a.sidebar_on_account);
+
+        // When: clicking the first list row
+        a.mouse_click(1, 1);
+
+        // Then: same as keyboard open — sidebar on Sent, reader focused
+        assert!(!a.sidebar_on_account);
+        assert_eq!(a.current_folder().map(|f| f.id), Some(sent.id));
+        assert_eq!(a.focus, Focus::Reader);
+        assert_eq!(a.current_message().map(|m| m.id), Some(sent_id));
+    }
+
+    #[test]
+    fn no_matches_filter_is_marked_active() {
+        // Given: a query that matches nothing
+        let mut a = app();
+        activate_search(&mut a, "zzznomatchzzz");
+
+        // When: checking filter state for empty-list UI copy
+        // Then: filter is active so the list can show "(no matches)" instead of "(no messages)"
+        assert!(a.messages.is_empty());
+        assert!(a.message_filter_active());
+    }
+
+    #[test]
+    fn tick_keeps_nearby_selection_when_filtered_id_vanishes() {
+        // Given: filtered list with selection on the last hit; corpus shrinks so that id is gone
+        let mut a = app();
+        activate_search(&mut a, "a");
+        assert!(a.messages.len() >= 2);
+        a.message_idx = a.messages.len() - 1;
+        let prev_idx = a.message_idx;
+        let gone_id = a.messages[prev_idx].id;
+        // Drop the selected message from the underlying corpus only.
+        a.all_messages.retain(|m| m.id != gone_id);
+        assert!(!a.all_messages.is_empty());
+
+        // When: filter is re-applied as tick would after a corpus update
+        a.apply_message_filter();
+
+        // Then: selection stays near the previous index (not forced to 0)
+        assert_eq!(a.message_idx, prev_idx.min(a.messages.len().saturating_sub(1)));
+        assert_ne!(a.current_message().map(|m| m.id), Some(gone_id));
+    }
+
+    #[test]
+    fn overlay_match_count_is_visible_list_not_global_hits() {
+        // Given: folder-scoped search (Inbox) while another folder also has a hit
+        let ds = InMemoryDataSource::sample();
+        let acc = ds.accounts()[0].id;
+        let sent = ds
+            .folders(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Sent)
+            .unwrap();
+        let unique = "OverlayCountOnlyInSentXYZ";
+        ds.insert_test_message(sent.id, unique);
+        let mut a = App::new(Arc::new(ds));
+        a.sidebar_on_account = false;
+        a.sidebar_folder_idx = a.accounts[0]
+            .folders
+            .iter()
+            .position(|f| f.role == FolderRole::Inbox)
+            .unwrap();
+        a.refresh_messages();
+
+        // When: searching a needle that exists only in Sent
+        activate_search(&mut a, unique);
+
+        // Then: visible list and search_results stay empty (scoped to Inbox, not global)
+        assert!(a.messages.is_empty());
+        assert!(a.search_results.is_empty());
+        assert_eq!(a.messages.len(), a.search_results.len());
+    }
+
+    #[test]
+    fn ignored_only_date_token_shows_full_folder() {
+        // Given: a full folder list
+        let mut a = app();
+        let full_len = a.messages.len();
+        assert!(full_len > 0);
+
+        // When: search is only an unparseable date operator
+        activate_search(&mut a, "after:nope");
+
+        // Then: the token is ignored and the full folder list stays visible
+        assert_eq!(a.messages.len(), full_len);
+    }
+
+    #[test]
+    fn multi_token_query_requires_every_token() {
+        // Given: a subject that contains one word but not another
+        let mut a = app();
+        let subject = a.messages[0].headers.subject.clone();
+        let first = subject.split_whitespace().next().unwrap_or("x").to_string();
+        let query = format!("{first} zzznomatchzzz");
+
+        // When: search requires both tokens
+        activate_search(&mut a, &query);
+
+        // Then: no rows match (AND semantics, not a single substring of the whole query)
+        assert!(a.messages.is_empty());
     }
 }

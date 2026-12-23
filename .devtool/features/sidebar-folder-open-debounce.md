@@ -1,14 +1,15 @@
 ---
 id: "sidebar-folder-open-debounce"
-status: "in-progress"
+status: "review"
 priority: "medium"
 assignee: null
 epic: null
 dueDate: null
 created: "2026-09-29T23:10:20.000Z"
-modified: "2026-09-29T23:17:24.000Z"
+modified: "2026-11-26T13:52:52.209Z"
+completedAt: null
 labels: ["tui", "performance", "sidebar"]
-order: "a2"
+order: "a0"
 ---
 # User can skim folders without lag from eager open
 

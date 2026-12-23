@@ -79,21 +79,7 @@ pub(crate) fn format_list_title(
 /// Render the message list pane.
 pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.focus == Focus::MessageList;
-    let title = match app.current_folder() {
-        Some(folder) => {
-            let unread = app.messages.iter().filter(|m| m.is_unread()).count();
-            let loading_more = app.data.is_loading_more(folder.id);
-            format_list_title(
-                &folder.name,
-                unread,
-                app.messages.len(),
-                folder.message_count as usize,
-                loading_more,
-                app.spinner_frame(),
-            )
-        }
-        None => " (no folder) ".to_string(),
-    };
+    let title = app.list_pane_title();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -103,6 +89,8 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     if app.messages.is_empty() {
         let text = if app.is_busy() {
             format!("{}  Loading messages...", app.spinner_frame())
+        } else if app.message_filter_active() {
+            "(no matches)".to_string()
         } else {
             "(no messages)".to_string()
         };
@@ -141,12 +129,17 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
             let from = truncate_to(&from, 18);
             let has_attach = app.message_has_attachments(m);
             let subject_raw = m.headers.subject.clone();
+            let subject_raw = match app.list_folder_label(m.folder_id) {
+                Some(folder) => format!("[{folder}] {subject_raw}"),
+                None => subject_raw,
+            };
             let subject = if has_attach {
                 format!("📎 {}", subject_raw)
             } else {
                 subject_raw
             };
-            let date = format_date(m.headers.date);
+            // Same clock as after:/before: and MCP search: IMAP INTERNALDATE.
+            let date = format_date(m.internal_date);
 
             let row_style = if unread { theme::unread() } else { theme::normal() };
             let ind_style = if flagged {
