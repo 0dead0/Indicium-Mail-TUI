@@ -47,13 +47,50 @@ fn truncate_to(s: &str, width: usize) -> String {
     out
 }
 
+/// Format the message list pane title, including loaded/total count when
+/// truncated and a spinner while another page is loading.
+pub(crate) fn format_list_title(
+    folder_name: &str,
+    unread: usize,
+    loaded: usize,
+    total: usize,
+    loading_more: bool,
+    spinner: char,
+) -> String {
+    if loaded < total {
+        if loading_more {
+            format!(
+                " {} ({} unread · {}/{} {} loading...) ",
+                folder_name, unread, loaded, total, spinner
+            )
+        } else {
+            format!(" {} ({} unread · {}/{}) ", folder_name, unread, loaded, total)
+        }
+    } else if loading_more {
+        format!(
+            " {} ({} unread · {} loading...) ",
+            folder_name, unread, spinner
+        )
+    } else {
+        format!(" {} ({} unread) ", folder_name, unread)
+    }
+}
+
 /// Render the message list pane.
 pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.focus == Focus::MessageList;
     let title = match app.current_folder() {
         Some(folder) => {
             let unread = app.messages.iter().filter(|m| m.is_unread()).count();
-            format!(" {} ({} unread) ", folder.name, unread)
+            let loading_more = app.data.is_loading_more(folder.id);
+            format_list_title(
+                &folder.name,
+                unread,
+                app.messages.len(),
+                folder.message_count as usize,
+                loading_more,
+                app.spinner_frame(),
+            )
         }
         None => " (no folder) ".to_string(),
     };

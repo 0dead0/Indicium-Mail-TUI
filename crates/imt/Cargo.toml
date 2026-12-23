@@ -32,3 +32,6 @@ rpassword = "7"
 chrono.workspace = true
 uuid.workspace = true
 lru = "0.12"
+
+[dev-dependencies]
+ratatui.workspace = true

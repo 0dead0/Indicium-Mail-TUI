@@ -1,6 +1,6 @@
 //! Data source abstraction and an in-memory mock implementation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, Utc};
@@ -71,6 +71,10 @@ pub trait DataSource: Send + Sync {
     fn status(&self) -> String { String::new() }
     /// Pop the next pending toast notification, if any. Default: None.
     fn pop_notification(&self) -> Option<String> { None }
+    /// Request loading the next page of older messages for `folder`. Default: no-op.
+    fn load_more_messages(&self, _folder: FolderId) {}
+    /// Whether a load-more request is currently in flight for `folder`. Default: false.
+    fn is_loading_more(&self, _folder: FolderId) -> bool { false }
 }
 
 #[derive(Default)]
@@ -88,6 +92,10 @@ pub struct InMemoryDataSource {
     inner: Arc<Mutex<InnerStore>>,
     /// Recorded `refresh` calls (newest last). For tests.
     refreshes: Arc<Mutex<Vec<(Option<AccountId>, Option<FolderId>)>>>,
+    /// Recorded `load_more_messages` calls (newest last). For tests.
+    load_more_calls: Arc<Mutex<Vec<FolderId>>>,
+    /// Folders currently marked as loading more messages. For tests.
+    loading_more: Arc<Mutex<HashSet<FolderId>>>,
 }
 
 impl InMemoryDataSource {
@@ -96,6 +104,8 @@ impl InMemoryDataSource {
         Self {
             inner: Arc::new(Mutex::new(InnerStore::default())),
             refreshes: Arc::new(Mutex::new(Vec::new())),
+            load_more_calls: Arc::new(Mutex::new(Vec::new())),
+            loading_more: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -109,6 +119,32 @@ impl InMemoryDataSource {
     /// Drain recorded `refresh` invocations (test helper).
     pub fn take_refreshes(&self) -> Vec<(Option<AccountId>, Option<FolderId>)> {
         std::mem::take(&mut *self.refreshes.lock().unwrap())
+    }
+
+    /// Drain recorded `load_more_messages` invocations (test helper).
+    pub fn take_load_more_calls(&self) -> Vec<FolderId> {
+        std::mem::take(&mut *self.load_more_calls.lock().unwrap())
+    }
+
+    /// Mark a folder as loading more messages (test helper).
+    pub fn set_loading_more(&self, folder: FolderId, loading: bool) {
+        let mut set = self.loading_more.lock().unwrap();
+        if loading {
+            set.insert(folder);
+        } else {
+            set.remove(&folder);
+        }
+    }
+
+    /// Set `message_count` on a folder (test helper).
+    pub fn set_folder_message_count(&self, folder: FolderId, count: u32) {
+        let mut store = self.inner.lock().unwrap();
+        for folders in store.folders.values_mut() {
+            if let Some(f) = folders.iter_mut().find(|f| f.id == folder) {
+                f.message_count = count;
+                return;
+            }
+        }
     }
 
     /// Set `uid_next` on a folder (test helper for stale / fresh scenarios).
@@ -350,6 +386,14 @@ impl DataSource for InMemoryDataSource {
 
     fn refresh(&self, account: Option<AccountId>, folder: Option<FolderId>) {
         self.refreshes.lock().unwrap().push((account, folder));
+    }
+
+    fn load_more_messages(&self, folder: FolderId) {
+        self.load_more_calls.lock().unwrap().push(folder);
+    }
+
+    fn is_loading_more(&self, folder: FolderId) -> bool {
+        self.loading_more.lock().unwrap().contains(&folder)
     }
 }
 
