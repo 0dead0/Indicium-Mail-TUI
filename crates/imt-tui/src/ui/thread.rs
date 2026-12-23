@@ -93,7 +93,8 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             } else {
                 m.headers.subject.clone()
             };
-            let full = app.data.message_body(m.id).or_else(|| m.body.clone());
+            // Cache only — body fetch is scheduled by App on selection change.
+            let full = app.data.cached_message_body(m.id).or_else(|| m.body.clone());
             let body = full
                 .as_ref()
                 .map(crate::ai::body_to_text)

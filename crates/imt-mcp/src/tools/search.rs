@@ -1,4 +1,4 @@
-//! Tool: search - Full-text search across messages.
+//! Tool: search - Full-text search across cached messages (`after:` / `before:` supported).
 
 use anyhow::Context;
 use serde_json::Value;
@@ -46,13 +46,12 @@ pub async fn search(ctx: &McpContext, params: Value) -> anyhow::Result<Value> {
             .map(|a| a.format())
             .unwrap_or_default();
 
-        let date_str = msg.headers.date.to_rfc3339();
-
+        // Same `date` field as `list_messages`: IMAP INTERNALDATE (also what after:/before: filter on).
         results.push(serde_json::json!({
             "id": msg.id.0.to_string(),
             "subject": msg.headers.subject,
             "from": from_str,
-            "date": date_str,
+            "date": msg.internal_date.to_rfc3339(),
             "snippet": msg.snippet,
             "folder_id": msg.folder_id.0.to_string(),
         }));

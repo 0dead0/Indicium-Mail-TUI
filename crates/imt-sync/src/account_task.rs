@@ -19,6 +19,12 @@ use imt_store::{Db, FolderRepo, MessageRepo};
 use crate::backfill::{
     may_backfill_in_phase, pick_backfill_folder, seed_backfill_cursor_if_needed, SyncPhase,
 };
+use crate::imap_ops;
+use crate::error::SyncError;
+use crate::jobs::{
+    drain_jobs, fail_pending, may_run_background, AccountJob, JobQueue, JobReceiver,
+};
+use std::time::Instant;
 use crate::password::{ensure_fresh_tokens, imap_provider_for};
 use crate::reconcile::reconcile_vanished_uids;
 use crate::snippet::make_snippet;
@@ -102,18 +108,29 @@ pub struct AccountTaskCtx {
     pub cancel: Arc<Notify>,
     /// Account being synchronised.
     pub account: Account,
+    /// User/background IMAP jobs from `SyncEngine` (single shared session).
+    pub jobs: JobReceiver,
 }
 
 /// Run the per-account loop until cancelled.
-pub async fn run(ctx: AccountTaskCtx) {
+pub async fn run(mut ctx: AccountTaskCtx) {
     let mut backoff = BACKOFF_INITIAL_SECS;
     loop {
-        let result = run_once(&ctx).await;
+        let result = run_once(&mut ctx).await;
         match result {
-            Ok(()) => return,
-            Err(SyncErrorReason::Cancelled) => return,
+            Ok(()) => {
+                fail_pending(&mut ctx.jobs, || SyncError::Cancelled);
+                return;
+            }
+            Err(SyncErrorReason::Cancelled) => {
+                fail_pending(&mut ctx.jobs, || SyncError::Cancelled);
+                return;
+            }
             Err(SyncErrorReason::Other(msg)) => {
                 error!(target: "imt-sync::account_task", account = ?ctx.account.id, "{}", msg);
+                fail_pending(&mut ctx.jobs, || {
+                    SyncError::Other(format!("IMAP unavailable: {msg}"))
+                });
                 let _ = ctx.tx.send(SyncEvent::Error {
                     account_id: Some(ctx.account.id),
                     message: msg.clone(),
@@ -124,7 +141,10 @@ pub async fn run(ctx: AccountTaskCtx) {
                 });
                 let sleep = Duration::from_secs(backoff);
                 select! {
-                    _ = ctx.cancel.notified() => return,
+                    _ = ctx.cancel.notified() => {
+                        fail_pending(&mut ctx.jobs, || SyncError::Cancelled);
+                        return;
+                    }
                     _ = tokio::time::sleep(sleep) => {}
                 }
                 backoff = (backoff * 2).min(BACKOFF_MAX_SECS);
@@ -147,7 +167,7 @@ impl std::fmt::Display for SyncErrorReason {
     }
 }
 
-async fn run_once(ctx: &AccountTaskCtx) -> std::result::Result<(), SyncErrorReason> {
+async fn run_once(ctx: &mut AccountTaskCtx) -> std::result::Result<(), SyncErrorReason> {
     let _ = ctx.tx.send(SyncEvent::AccountConnecting {
         account_id: ctx.account.id,
     });
@@ -185,6 +205,11 @@ async fn run_once(ctx: &AccountTaskCtx) -> std::result::Result<(), SyncErrorReas
         }
     }
 
+    // Drain any jobs that arrived during connect before entering IDLE.
+    let mut pending = JobQueue::<AccountJob>::new();
+    drain_jobs(&mut ctx.jobs, &mut pending);
+    run_pending_jobs(ctx, &mut backend, &mut pending).await;
+
     let inbox_path = match primary.map(|f| f.path.clone()) {
         Some(p) => p,
         None => {
@@ -207,10 +232,40 @@ async fn run_once(ctx: &AccountTaskCtx) -> std::result::Result<(), SyncErrorReas
                 let _ = idle.done().await;
                 return Err(SyncErrorReason::Cancelled);
             }
+            maybe_job = ctx.jobs.recv() => {
+                let Some(first) = maybe_job else {
+                    let _ = idle.done().await;
+                    return Err(SyncErrorReason::Cancelled);
+                };
+                let wake = Instant::now();
+                info!(
+                    target: "imt-sync::account_task",
+                    account = ?ctx.account.id,
+                    job = first.job.kind_label(),
+                    "leaving idle for job"
+                );
+                let _ = idle.done().await;
+                debug!(
+                    target: "imt-sync::account_task",
+                    elapsed_ms = wake.elapsed().as_millis() as u64,
+                    "idle DONE"
+                );
+                pending.push(first.kind, first.job);
+                drain_jobs(&mut ctx.jobs, &mut pending);
+                run_pending_jobs(ctx, &mut backend, &mut pending).await;
+                idle = backend
+                    .idle(&inbox_path)
+                    .await
+                    .map_err(|e| SyncErrorReason::Other(format!("idle re-enter: {}", e)))?;
+                info!(target: "imt-sync::account_task", "entering idle on {}", inbox_path);
+            }
             ev = idle.next() => {
                 match ev {
                     Ok(IdleEvent::Exists(_)) | Ok(IdleEvent::Expunge(_)) | Ok(IdleEvent::Flags(_)) => {
                         let _ = idle.done().await;
+                        // User jobs first, then IDLE-driven inbox resync.
+                        drain_jobs(&mut ctx.jobs, &mut pending);
+                        run_pending_jobs(ctx, &mut backend, &mut pending).await;
                         let folders = sync_folder_list(ctx, &mut backend).await?;
                         if let Some(folder) = folders.iter().find(|f| f.path == inbox_path) {
                             if let Err(e) = sync_one_folder(ctx, &mut backend, folder).await {
@@ -220,10 +275,13 @@ async fn run_once(ctx: &AccountTaskCtx) -> std::result::Result<(), SyncErrorReas
                                 });
                             }
                         }
+                        drain_jobs(&mut ctx.jobs, &mut pending);
+                        run_pending_jobs(ctx, &mut backend, &mut pending).await;
                         idle = backend
                             .idle(&inbox_path)
                             .await
                             .map_err(|e| SyncErrorReason::Other(format!("idle re-enter: {}", e)))?;
+                        info!(target: "imt-sync::account_task", "entering idle on {}", inbox_path);
                     }
                     Err(e) => {
                         return Err(SyncErrorReason::Other(format!("idle: {}", e)));
@@ -233,20 +291,67 @@ async fn run_once(ctx: &AccountTaskCtx) -> std::result::Result<(), SyncErrorReas
             _ = tokio::time::sleep(Duration::from_secs(BACKFILL_IDLE_SECS)) => {
                 debug_assert!(may_backfill_in_phase(SyncPhase::IdleQuiet));
                 let _ = idle.done().await;
-                if let Err(e) = run_one_backfill_chunk(ctx, &mut backend, &inbox_path).await {
-                    warn!(target: "imt-sync::account_task", "backfill: {}", e);
-                    let _ = ctx.tx.send(SyncEvent::Error {
-                        account_id: Some(ctx.account.id),
-                        message: format!("backfill: {}", e),
-                    });
+                drain_jobs(&mut ctx.jobs, &mut pending);
+                run_pending_jobs(ctx, &mut backend, &mut pending).await;
+                if may_run_background(&pending) {
+                    if let Err(e) = run_one_backfill_chunk(ctx, &mut backend, &inbox_path).await {
+                        warn!(target: "imt-sync::account_task", "backfill: {}", e);
+                        let _ = ctx.tx.send(SyncEvent::Error {
+                            account_id: Some(ctx.account.id),
+                            message: format!("backfill: {}", e),
+                        });
+                    }
+                    // After a chunk, prefer any user jobs that arrived mid-chunk.
+                    drain_jobs(&mut ctx.jobs, &mut pending);
+                    run_pending_jobs(ctx, &mut backend, &mut pending).await;
                 }
                 idle = backend
                     .idle(&inbox_path)
                     .await
                     .map_err(|e| SyncErrorReason::Other(format!("idle re-enter: {}", e)))?;
+                info!(target: "imt-sync::account_task", "entering idle on {}", inbox_path);
             }
         }
     }
+}
+
+async fn run_pending_jobs<B: MailBackend>(
+    ctx: &mut AccountTaskCtx,
+    backend: &mut B,
+    pending: &mut JobQueue<AccountJob>,
+) {
+    let user = pending.user_len();
+    let background = pending.background_len();
+    if user + background == 0 {
+        return;
+    }
+    info!(
+        target: "imt-sync::account_task",
+        account = ?ctx.account.id,
+        user_jobs = user,
+        background_jobs = background,
+        "draining job queue"
+    );
+    let batch = Instant::now();
+    while let Some((kind, job)) = pending.pop_next() {
+        debug!(
+            target: "imt-sync::account_task",
+            job = job.kind_label(),
+            lane = ?kind,
+            remaining_user = pending.user_len(),
+            remaining_background = pending.background_len(),
+            "dequeue job"
+        );
+        imap_ops::execute_job(&ctx.db, &ctx.tx, backend, ctx.account.id, job).await;
+        // Late user jobs cut in before remaining background work.
+        drain_jobs(&mut ctx.jobs, pending);
+    }
+    info!(
+        target: "imt-sync::account_task",
+        account = ?ctx.account.id,
+        batch_ms = batch.elapsed().as_millis() as u64,
+        "job queue drained"
+    );
 }
 
 async fn sync_folder_list<B: MailBackend>(

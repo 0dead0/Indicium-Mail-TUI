@@ -114,15 +114,29 @@ impl DataSource for SyncDataSource {
     }
 
     fn message_body(&self, message: MessageId) -> Option<MessageBody> {
-        let cached = self.snapshot.get_body(message);
-        if cached.is_some() {
-            return cached;
+        if let Some(body) = self.cached_message_body(message) {
+            return Some(body);
+        }
+        self.request_message_body(message);
+        None
+    }
+
+    fn cached_message_body(&self, message: MessageId) -> Option<MessageBody> {
+        self.snapshot.get_body(message)
+    }
+
+    fn request_message_body(&self, message: MessageId) {
+        if self.snapshot.get_body(message).is_some() {
+            return;
         }
         let mut inflight = self.in_flight_bodies.lock().unwrap();
         if inflight.insert(message) {
             let _ = self.commands.send(Command::FetchBody(message));
         }
-        None
+    }
+
+    fn is_body_fetch_in_flight(&self, message: MessageId) -> bool {
+        self.in_flight_bodies.lock().unwrap().contains(&message)
     }
 
     fn thread(&self, message: MessageId) -> Vec<Message> {
@@ -239,6 +253,15 @@ impl DataSource for SyncDataSource {
 
     fn mark_as_spam(&self, message: MessageId) -> anyhow::Result<()> {
         let junk_id = self.folder_role_for(message, FolderRole::Junk)?;
+        // Enqueue before mutating the snapshot so a closed channel cannot leave
+        // a local $Junk flag with no engine command.
+        self.commands
+            .send(Command::SetFlag {
+                message_id: message,
+                flag: Flag::spam(),
+                add: true,
+            })
+            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
         self.snapshot.write(|s| {
             for msgs in s.messages_by_folder.values_mut() {
                 if let Some(m) = msgs.iter_mut().find(|m| m.id == message) {
@@ -248,11 +271,6 @@ impl DataSource for SyncDataSource {
                     break;
                 }
             }
-        });
-        let _ = self.commands.send(Command::SetFlag {
-            message_id: message,
-            flag: Flag::spam(),
-            add: true,
         });
         self.move_message(message, junk_id)
     }
@@ -277,19 +295,11 @@ impl DataSource for SyncDataSource {
 
     fn search(&self, query: &str) -> Vec<MessageId> {
         let parsed = imt_core::parse_search_query(query);
-        if parsed.text.is_empty() && parsed.after.is_none() && parsed.before.is_none() {
-            return Vec::new();
-        }
-        let text = parsed.text.to_lowercase();
         self.snapshot.read(|s| {
             let mut out = Vec::new();
             for msgs in s.messages_by_folder.values() {
                 for m in msgs {
                     if !imt_core::matches_date_bounds(m.internal_date, parsed.after, parsed.before) {
-                        continue;
-                    }
-                    if text.is_empty() {
-                        out.push(m.id);
                         continue;
                     }
                     let hay = format!(
@@ -298,7 +308,7 @@ impl DataSource for SyncDataSource {
                         m.headers.from.iter().map(|a| a.format()).collect::<Vec<_>>().join(" "),
                         m.snippet
                     );
-                    if hay.to_lowercase().contains(&text) {
+                    if imt_core::matches_search_text(&hay, &parsed.text) {
                         out.push(m.id);
                     }
                 }
@@ -376,6 +386,29 @@ impl DataSource for SyncDataSource {
     }
 }
 
+/// Enqueue every bulk-sync folder without holding the command worker, then
+/// surface per-folder failures as notifications.
+async fn enqueue_bulk_sync(
+    engine: &SyncEngine,
+    snapshot: &Snapshot,
+    folders: impl Iterator<Item = (AccountId, Folder)>,
+) {
+    let mut replies = Vec::new();
+    for (aid, f) in folders.filter(|(_, f)| imt_net::is_bulk_sync_folder(&f.path)) {
+        match engine.enqueue_sync_folder_background(aid, f.id).await {
+            Ok(rx) => replies.push((f.path, rx)),
+            Err(e) => snapshot.push_notification(format!("Sync failed: {}", e)),
+        }
+    }
+    for (path, rx) in replies {
+        match rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => snapshot.push_notification(format!("Sync failed ({path}): {e}")),
+            Err(_) => {} // worker cancelled / dropped
+        }
+    }
+}
+
 /// Handle commands by dispatching to the `SyncEngine`. Runs until the
 /// command channel is closed.
 pub async fn command_worker(
@@ -444,13 +477,29 @@ pub async fn command_worker(
             Command::FetchBody(mid) => {
                 match engine.fetch_body(mid).await {
                     Ok(body) => snapshot.put_body(mid, body),
+                    // Superseded / cancelled body fetches are silent (latest-wins + skim).
+                    Err(imt_sync::SyncError::Cancelled) => {}
                     Err(e) => snapshot.push_notification(format!("Fetch body failed: {}", e)),
                 }
                 in_flight_bodies.lock().unwrap().remove(&mid);
             }
             Command::SyncFolder { account, folder } => {
-                if let Err(e) = engine.sync_folder(account, folder).await {
-                    snapshot.push_notification(format!("Sync failed: {}", e));
+                // Enqueue and detach so FetchBody is not blocked behind folder sync.
+                match engine.enqueue_sync_folder(account, folder).await {
+                    Ok((_outcome, Some(reply_rx))) => {
+                        let snapshot = snapshot.clone();
+                        tokio::spawn(async move {
+                            match reply_rx.await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => {
+                                    snapshot.push_notification(format!("Sync failed: {e}"))
+                                }
+                                Err(_) => {}
+                            }
+                        });
+                    }
+                    Ok((_, None)) => {} // non-selectable skip
+                    Err(e) => snapshot.push_notification(format!("Sync failed: {e}")),
                 }
             }
             Command::SyncAccount { account } => {
@@ -460,11 +509,13 @@ pub async fn command_worker(
                         .cloned()
                         .unwrap_or_default()
                 });
-                for f in folders.into_iter().filter(|f| imt_net::is_bulk_sync_folder(&f.path)) {
-                    if let Err(e) = engine.sync_folder(account, f.id).await {
-                        snapshot.push_notification(format!("Sync failed: {}", e));
-                    }
-                }
+                // Detach so FetchBody / flags are not blocked behind bulk sync.
+                let engine = Arc::clone(&engine);
+                let snapshot = snapshot.clone();
+                tokio::spawn(async move {
+                    enqueue_bulk_sync(&engine, &snapshot, folders.into_iter().map(|f| (account, f)))
+                        .await;
+                });
             }
             Command::Move { message_id, dest_folder } => {
                 if let Err(e) = engine.move_message(message_id, dest_folder).await {
@@ -485,14 +536,11 @@ pub async fn command_worker(
                         .flat_map(|(aid, fs)| fs.iter().map(move |f| (*aid, f.clone())))
                         .collect::<Vec<_>>()
                 });
-                for (aid, f) in folders
-                    .into_iter()
-                    .filter(|(_, f)| imt_net::is_bulk_sync_folder(&f.path))
-                {
-                    if let Err(e) = engine.sync_folder(aid, f.id).await {
-                        snapshot.push_notification(format!("Sync failed: {}", e));
-                    }
-                }
+                let engine = Arc::clone(&engine);
+                let snapshot = snapshot.clone();
+                tokio::spawn(async move {
+                    enqueue_bulk_sync(&engine, &snapshot, folders.into_iter()).await;
+                });
             }
             Command::SetFlag { message_id, flag, add } => {
                 if let Err(e) = engine.set_flag(message_id, flag, add).await {
@@ -500,6 +548,199 @@ pub async fn command_worker(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use imt_core::{
+        Address, AuthMethod, Folder, FolderRole, ImapConfig, Message, MessageHeaders, MessageId,
+        SmtpConfig, Tls, Uid,
+    };
+    use imt_tui::DataSource;
+
+    fn sample_account() -> Account {
+        let auth = AuthMethod::Password {
+            username: "me@example.com".into(),
+        };
+        Account {
+            id: AccountId::new(),
+            display_name: "Me".into(),
+            address: Address {
+                name: Some("Me".into()),
+                email: "me@example.com".into(),
+            },
+            imap: ImapConfig {
+                host: "imap".into(),
+                port: 993,
+                tls: Tls::Implicit,
+                auth: auth.clone(),
+            },
+            smtp: SmtpConfig {
+                host: "smtp".into(),
+                port: 465,
+                tls: Tls::Implicit,
+                auth,
+            },
+            order: 0,
+            keep_on_server: true,
+        }
+    }
+
+    fn folder(account_id: AccountId, path: &str, role: FolderRole) -> Folder {
+        Folder {
+            id: FolderId::new(),
+            account_id,
+            path: path.into(),
+            name: path.into(),
+            role,
+            uid_validity: 1,
+            uid_next: 2,
+            message_count: 1,
+            unread_count: 0,
+        }
+    }
+
+    fn envelope(account_id: AccountId, folder_id: FolderId) -> Message {
+        Message {
+            id: MessageId::new(),
+            account_id,
+            folder_id,
+            thread_id: None,
+            uid: Uid(1),
+            headers: MessageHeaders {
+                rfc_message_id: Some("<1@x>".into()),
+                in_reply_to: None,
+                references: vec![],
+                from: vec![Address {
+                    name: None,
+                    email: "a@b.com".into(),
+                }],
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+                reply_to: vec![],
+                subject: "s".into(),
+                date: Utc::now(),
+            },
+            flags: vec![],
+            size: 10,
+            body: None,
+            has_attachments: false,
+            snippet: "s".into(),
+            internal_date: Utc::now(),
+        }
+    }
+
+    fn given_inbox_message_with_junk() -> (SyncDataSource, mpsc::UnboundedReceiver<Command>, MessageId, FolderId) {
+        let snapshot = Snapshot::new();
+        let account = sample_account();
+        let inbox = folder(account.id, "INBOX", FolderRole::Inbox);
+        let junk = folder(account.id, "Spam", FolderRole::Junk);
+        let msg = envelope(account.id, inbox.id);
+        let msg_id = msg.id;
+        let inbox_id = inbox.id;
+        snapshot.write(|s| {
+            s.accounts = vec![account.clone()];
+            s.folders_by_account
+                .insert(account.id, vec![inbox, junk]);
+            s.messages_by_folder.insert(inbox_id, vec![msg]);
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        (SyncDataSource::new(snapshot, tx), rx, msg_id, inbox_id)
+    }
+
+    #[test]
+    fn mark_as_spam_without_junk_errors_and_queues_nothing() {
+        // Given: an account with no Junk folder
+        let snapshot = Snapshot::new();
+        let account = sample_account();
+        let inbox = folder(account.id, "INBOX", FolderRole::Inbox);
+        let msg = envelope(account.id, inbox.id);
+        let msg_id = msg.id;
+        let inbox_id = inbox.id;
+        snapshot.write(|s| {
+            s.accounts = vec![account.clone()];
+            s.folders_by_account
+                .insert(account.id, vec![inbox]);
+            s.messages_by_folder.insert(inbox_id, vec![msg]);
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ds = SyncDataSource::new(snapshot, tx);
+
+        // When: mark as spam runs
+        let err = ds.mark_as_spam(msg_id).expect_err("should fail without junk");
+
+        // Then: explicit error, message stays, no engine commands queued
+        assert!(err.to_string().contains("No Junk"));
+        let still = ds.messages(inbox_id);
+        assert_eq!(still.len(), 1);
+        assert!(!still[0].is_spam());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn mark_as_spam_queues_set_flag_then_move() {
+        // Given: inbox message and Junk folder
+        let (ds, mut rx, msg_id, _inbox) = given_inbox_message_with_junk();
+
+        // When: mark as spam runs
+        ds.mark_as_spam(msg_id).expect("mark as spam");
+
+        // Then: SetFlag($Junk) then Move, in that order
+        let first = rx.try_recv().expect("SetFlag command");
+        match first {
+            Command::SetFlag {
+                message_id,
+                flag,
+                add: true,
+            } => {
+                assert_eq!(message_id, msg_id);
+                assert_eq!(flag, Flag::spam());
+            }
+            _ => panic!("expected SetFlag first"),
+        }
+        let second = rx.try_recv().expect("Move command");
+        match second {
+            Command::Move { message_id, .. } => assert_eq!(message_id, msg_id),
+            _ => panic!("expected Move second"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn mark_as_spam_closed_channel_does_not_leave_local_spam_flag() {
+        // Given: inbox message, Junk folder, and a closed engine channel
+        let snapshot = Snapshot::new();
+        let account = sample_account();
+        let inbox = folder(account.id, "INBOX", FolderRole::Inbox);
+        let junk = folder(account.id, "Spam", FolderRole::Junk);
+        let msg = envelope(account.id, inbox.id);
+        let msg_id = msg.id;
+        let inbox_id = inbox.id;
+        snapshot.write(|s| {
+            s.accounts = vec![account.clone()];
+            s.folders_by_account
+                .insert(account.id, vec![inbox, junk]);
+            s.messages_by_folder.insert(inbox_id, vec![msg]);
+        });
+        let (tx, rx) = mpsc::unbounded_channel();
+        drop(rx); // close channel
+        let ds = SyncDataSource::new(snapshot, tx);
+
+        // When: mark as spam runs
+        let err = ds.mark_as_spam(msg_id).expect_err("should fail when channel closed");
+
+        // Then: error returned and local message is not left marked spam in place
+        assert!(err.to_string().contains("channel closed"));
+        let still = ds.messages(inbox_id);
+        assert_eq!(still.len(), 1);
+        assert!(
+            !still[0].is_spam(),
+            "must not leave $Junk on the local message after a failed enqueue"
+        );
     }
 }
 

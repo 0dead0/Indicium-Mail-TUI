@@ -24,4 +24,6 @@ pub use draft::{Draft, DraftId, DraftKind};
 pub use event::SyncEvent;
 pub use error::{CoreError, Result};
 pub use id::Uid;
-pub use search_query::{matches_date_bounds, parse_search_query, ParsedSearchQuery};
+pub use search_query::{
+    is_empty_search, matches_date_bounds, matches_search_text, parse_search_query, ParsedSearchQuery,
+};

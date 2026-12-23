@@ -1,14 +1,15 @@
 ---
 id: "filter-local-mail-by-date"
-status: "review"
+status: "ops"
 priority: "medium"
 assignee: null
 epic: null
 dueDate: null
 created: "2026-11-23T18:05:57.000Z"
-modified: "2026-11-23T18:22:30.000Z"
+modified: "2026-11-25T23:01:32.399Z"
+completedAt: null
 labels: ["search", "store", "mcp", "tui"]
-order: "a4"
+order: "a2"
 ---
 # User can filter local mail according to date (before and after)
 
@@ -75,11 +76,15 @@ so that I can find messages in a time window without leaving `/` search.
 
 ## Implementation
 
-- `imt_core::parse_search_query` / `matches_date_bounds` — shared parse (local midnight, relative `today`/`yesterday`/`Nd`).
-- `SearchRepo::query` — FTS + date bounds via QueryBuilder; date-only skips FTS.
-- TUI `DataSource::search` (live snapshot + in-memory mock) applies the same parse/bounds.
+- `imt_core::parse_search_query` / `matches_date_bounds` / `matches_search_text` / `is_empty_search` — shared parse + token-AND text match (local midnight, relative `today`/`yesterday`/`Nd`).
+- `SearchRepo::query` — FTS + date bounds via QueryBuilder; date-only skips FTS; effective-empty (e.g. `after:nope`) returns no rows (TUI `/` still shows full scoped corpus).
+- TUI `DataSource::search` (live snapshot + in-memory mock) applies the same parse/bounds/token-AND.
 - MCP `search` unchanged API (same `query` string); docs updated.
 - Docs: README, MCP_DOCUMENTATION, CHANGELOG.
+- Follow-up: MCP `tools/list` discovery text for `search` / `query` now documents `after:` / `before:` (agents were missing them from truncated schema-only discovery).
+- Review follow-up (2026-11-23): align in-memory/snapshot text match with FTS multi-token AND; ignored-only date tokens no longer yield empty results.
+- Review follow-up (2026-11-25): harden `Nd` with `try_days`/`checked_sub_signed` (no panic); require `d` suffix; local midnight via `.earliest()`; MCP `search` `date` = INTERNALDATE like `list_messages`.
+- Review follow-up (Bugbot): list column = INTERNALDATE; spaced `after: YYYY-MM-DD`; store/MCP effective-empty → `[]` (TUI still full corpus); docs: TUI text ≠ FTS body (3A).
 
 ## Tests
 
@@ -127,4 +132,19 @@ Name: search_after_filters_by_local_internal_date (TUI mock)
 Given: in-memory messages straddling a local day  
 When: search after:YYYY-MM-DD  
 Then: only on-or-after message returned
+
+Name: huge_relative_days_are_ignored_without_panic  
+Given: after:999999999d plus text  
+When: parse runs  
+Then: no panic; after unbound; text kept
+
+Name: bare_digits_without_d_suffix_are_ignored  
+Given: after:7  
+When: parse runs  
+Then: empty search (token ignored)
+
+Name: before_yesterday_uses_local_day_start / after_today_uses_local_day_start / operator_prefix_is_case_insensitive  
+Given: relative or AFTER: absolute forms  
+When: parse runs  
+Then: local-day bounds match
 )

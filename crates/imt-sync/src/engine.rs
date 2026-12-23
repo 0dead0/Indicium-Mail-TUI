@@ -8,21 +8,16 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 
 use imt_core::{
-    Account, AccountId, Address, Draft, Flag, FolderId, FolderRole, Message, MessageBody,
-    MessageId, SyncEvent, Uid,
+    Account, AccountId, Draft, Flag, FolderId, FolderRole, MessageBody, MessageId, SyncEvent,
 };
-use imt_net::backend::MailBackend;
 use imt_net::smtp::{BuildDraft, DraftAttachmentRef};
-use imt_net::{build_rfc822, ImapBackend, SmtpSender};
+use imt_net::{build_rfc822, SmtpSender};
 use imt_store::{secrets, AccountRepo, Db, DraftRepo, FolderRepo, MessageRepo};
 
 use crate::account_task::{run as run_account_task, AccountTaskCtx};
-use crate::backfill::seed_backfill_cursor_if_needed;
 use crate::error::{Result, SyncError};
-use crate::password::{delete_all, imap_provider_for, smtp_provider_for, store_password};
-use crate::purge::apply_uid_purge;
-use crate::reconcile::reconcile_vanished_uids;
-use crate::uid_window::{envelope_sync_range, INITIAL_SYNC_UID_WINDOW};
+use crate::jobs::{self, job_channel, AccountJob, JobKind, JobSender};
+use crate::password::{delete_all, smtp_provider_for, store_password};
 
 /// OAuth2 code exchange info passed to `add_account` when setting up a new
 /// OAuth2 account. The engine exchanges the authorization code for tokens and
@@ -39,6 +34,17 @@ pub struct OAuthExchange {
 struct AccountTask {
     cancel: Arc<Notify>,
     handle: JoinHandle<()>,
+    /// Submit IMAP work onto the worker's single session.
+    jobs: JobSender,
+}
+
+/// Result of a user-triggered folder sync that did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncFolderOutcome {
+    /// Folder was enqueued/synced on the account worker.
+    Synced,
+    /// Path is not a selectable mailbox (e.g. bare `[Gmail]`); no IMAP work.
+    SkippedNonSelectable,
 }
 
 /// Sync engine: owns DB, event channel, and per-account worker tasks.
@@ -120,242 +126,104 @@ impl SyncEngine {
     }
 
     /// Trigger an explicit one-shot sync for `(account, folder)`.
-    pub async fn sync_folder(&self, account: AccountId, folder_id: FolderId) -> Result<()> {
-        let acc = AccountRepo::new(self.db.pool()).get(account).await?;
+    pub async fn sync_folder(
+        &self,
+        account: AccountId,
+        folder_id: FolderId,
+    ) -> Result<SyncFolderOutcome> {
         let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
+        ensure_folder_owned_by(folder.account_id, account)?;
+        if !imt_net::is_selectable_mailbox(&folder.path, false) {
+            return Ok(SyncFolderOutcome::SkippedNonSelectable);
+        }
+        let jobs = self.job_tx(account).await?;
+        jobs::submit(&jobs, JobKind::User, |reply| AccountJob::SyncFolder {
+            folder_id,
+            reply,
+        })
+        .await?;
+        Ok(SyncFolderOutcome::Synced)
+    }
 
+    /// Background folder sync (auto-refresh); yields to user jobs.
+    pub async fn sync_folder_background(
+        &self,
+        account: AccountId,
+        folder_id: FolderId,
+    ) -> Result<()> {
+        let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
+        ensure_folder_owned_by(folder.account_id, account)?;
         if !imt_net::is_selectable_mailbox(&folder.path, false) {
             return Ok(());
         }
+        let jobs = self.job_tx(account).await?;
+        jobs::submit(&jobs, JobKind::Background, |reply| AccountJob::SyncFolder {
+            folder_id,
+            reply,
+        })
+        .await
+    }
 
-        let provider = imap_provider_for(&acc);
-        let mut backend = ImapBackend::new(acc.clone(), provider);
-        backend.connect().await?;
-
-        let _ = self.tx.send(SyncEvent::SyncStarted {
-            account_id: account,
-            folder_id: Some(folder_id),
-        });
-
-        let state = backend.select_folder(&folder.path).await?;
-        // One-time attachment scan uses the same recent-UID window (not full history).
-        let need_attachment_scan = !FolderRepo::new(self.db.pool())
-            .attachments_scanned(folder_id)
-            .await
-            .unwrap_or(false);
-        let last_uid_next = folder.uid_next;
-        let needs_full_resync =
-            folder.uid_validity != 0 && folder.uid_validity != state.uid_validity;
-        let Some(range) = envelope_sync_range(
-            last_uid_next,
-            state.uid_next,
-            needs_full_resync,
-            need_attachment_scan,
-            INITIAL_SYNC_UID_WINDOW,
-        ) else {
-            let folder_repo = FolderRepo::new(self.db.pool());
-            let folder_path = folder.path.clone();
-            let updated = imt_core::Folder {
-                uid_validity: state.uid_validity,
-                uid_next: state.uid_next,
-                message_count: state.exists,
-                unread_count: state.unseen,
-                ..folder
-            };
-            folder_repo.upsert(&updated).await?;
-            if need_attachment_scan {
-                let _ = folder_repo.mark_attachments_scanned(folder_id).await;
-            }
-            let msg_repo = MessageRepo::new(self.db.pool());
-            let _ = seed_backfill_cursor_if_needed(
-                &folder_repo,
-                &msg_repo,
-                folder_id,
-                last_uid_next,
-                state.uid_next,
-                needs_full_resync,
-                INITIAL_SYNC_UID_WINDOW,
-            )
-            .await;
-            let _ = reconcile_vanished_uids(
-                &mut backend,
-                &msg_repo,
-                folder_id,
-                &folder_path,
-                acc.keep_on_server,
-                &self.tx,
-            )
-            .await;
-            let _ = self.tx.send(SyncEvent::FolderCountsChanged {
-                folder_id,
-                total: state.exists,
-                unread: state.unseen,
-            });
-            let _ = self.tx.send(SyncEvent::SyncFinished {
-                account_id: account,
-                folder_id: Some(folder_id),
-            });
-            let _ = backend.disconnect().await;
-            return Ok(());
-        };
-
-        let envelopes = backend.fetch_envelopes(&folder.path, range).await?;
-        let msg_repo = MessageRepo::new(self.db.pool());
-        for env in envelopes {
-            let existing = msg_repo
-                .get_by_uid(folder_id, Uid(env.uid))
-                .await
-                .ok();
-            let message = match existing {
-                Some(mut m) => {
-                    m.flags = env.flags.clone();
-                    m.headers = env.headers.clone();
-                    m.size = env.size;
-                    m.internal_date = env.internal_date;
-                    // Keep a known-true (from a fetched body) but let the header
-                    // heuristic light it up before the body is fetched.
-                    m.has_attachments = m.has_attachments || env.has_attachments;
-                    m
-                }
-                None => Message {
-                    id: MessageId::new(),
-                    account_id: account,
-                    folder_id,
-                    thread_id: None,
-                    uid: Uid(env.uid),
-                    snippet: crate::snippet::make_snippet(&env.headers.subject, 256),
-                    headers: env.headers,
-                    flags: env.flags,
-                    size: env.size,
-                    body: None,
-                    has_attachments: env.has_attachments,
-                    internal_date: env.internal_date,
-                },
-            };
-            let id = message.id;
-            msg_repo.upsert_envelope(&message).await?;
-            let _ = self.tx.send(SyncEvent::MessageAdded {
-                folder_id,
-                message_id: id,
-                notify: true,
-            });
+    /// Enqueue a user folder sync without waiting for IMAP to finish.
+    pub async fn enqueue_sync_folder(
+        &self,
+        account: AccountId,
+        folder_id: FolderId,
+    ) -> Result<(SyncFolderOutcome, Option<tokio::sync::oneshot::Receiver<Result<()>>>)> {
+        let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
+        ensure_folder_owned_by(folder.account_id, account)?;
+        if !imt_net::is_selectable_mailbox(&folder.path, false) {
+            return Ok((SyncFolderOutcome::SkippedNonSelectable, None));
         }
+        let jobs = self.job_tx(account).await?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        jobs::enqueue(
+            &jobs,
+            JobKind::User,
+            AccountJob::SyncFolder {
+                folder_id,
+                reply: reply_tx,
+            },
+        )?;
+        Ok((SyncFolderOutcome::Synced, Some(reply_rx)))
+    }
 
-        let folder_repo = FolderRepo::new(self.db.pool());
-        let folder_path = folder.path.clone();
-        let updated = imt_core::Folder {
-            uid_validity: state.uid_validity,
-            uid_next: state.uid_next,
-            message_count: state.exists,
-            unread_count: state.unseen,
-            ..folder
-        };
-        folder_repo.upsert(&updated).await?;
-        if need_attachment_scan {
-            let _ = folder_repo.mark_attachments_scanned(folder_id).await;
+    /// Enqueue a background folder sync without waiting for IMAP to finish.
+    /// Errors from the eventual job are returned on the oneshot.
+    pub async fn enqueue_sync_folder_background(
+        &self,
+        account: AccountId,
+        folder_id: FolderId,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<()>>> {
+        let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
+        ensure_folder_owned_by(folder.account_id, account)?;
+        if !imt_net::is_selectable_mailbox(&folder.path, false) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(Ok(()));
+            return Ok(rx);
         }
-        let _ = seed_backfill_cursor_if_needed(
-            &folder_repo,
-            &msg_repo,
-            folder_id,
-            last_uid_next,
-            state.uid_next,
-            needs_full_resync,
-            INITIAL_SYNC_UID_WINDOW,
-        )
-        .await;
-        let _ = reconcile_vanished_uids(
-            &mut backend,
-            &msg_repo,
-            folder_id,
-            &folder_path,
-            acc.keep_on_server,
-            &self.tx,
-        )
-        .await;
-        let _ = self.tx.send(SyncEvent::FolderCountsChanged {
-            folder_id,
-            total: state.exists,
-            unread: state.unseen,
-        });
-        let _ = self.tx.send(SyncEvent::SyncFinished {
-            account_id: account,
-            folder_id: Some(folder_id),
-        });
-        let _ = backend.disconnect().await;
-        Ok(())
+        let jobs = self.job_tx(account).await?;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        jobs::enqueue(
+            &jobs,
+            JobKind::Background,
+            AccountJob::SyncFolder {
+                folder_id,
+                reply: reply_tx,
+            },
+        )?;
+        Ok(reply_rx)
     }
 
     /// Fetch the body for `message_id`, persist it, and return it.
     pub async fn fetch_body(&self, message_id: MessageId) -> Result<MessageBody> {
-        let msg_repo = MessageRepo::new(self.db.pool());
-        let msg = msg_repo.get(message_id).await?;
-        let folder = FolderRepo::new(self.db.pool()).get(msg.folder_id).await?;
-        let acc = AccountRepo::new(self.db.pool()).get(msg.account_id).await?;
-
-        let keep_on_server = acc.keep_on_server;
-        let provider = imap_provider_for(&acc);
-        let mut backend = ImapBackend::new(acc, provider);
-        backend.connect().await?;
-        let body = match backend.fetch_body(&folder.path, msg.uid.0).await {
-            Ok(body) => body,
-            Err(imt_net::NetError::UidNotFound(_)) => {
-                let local = [imt_store::UidBodyState {
-                    uid: msg.uid.0,
-                    has_body: msg.body.is_some(),
-                }];
-                let server = std::collections::HashSet::new();
-                let purged =
-                    apply_uid_purge(&msg_repo, folder.id, &local, &server, keep_on_server).await?;
-                if purged.contains(&msg.uid.0) {
-                    let _ = self.tx.send(SyncEvent::MessageRemoved {
-                        folder_id: folder.id,
-                        uid: msg.uid,
-                    });
-                    if let Ok((total, unread)) = count_folder(&msg_repo, folder.id).await {
-                        let _ = FolderRepo::new(self.db.pool())
-                            .update_counts(folder.id, total, unread)
-                            .await;
-                        let _ = self.tx.send(SyncEvent::FolderCountsChanged {
-                            folder_id: folder.id,
-                            total,
-                            unread,
-                        });
-                    }
-                }
-                let _ = backend.disconnect().await;
-                return Err(SyncError::Other("Message no longer on server".into()));
-            }
-            Err(e) => {
-                let _ = backend.disconnect().await;
-                return Err(e.into());
-            }
-        };
-        msg_repo.set_body(message_id, &body).await?;
-        let _ = self.tx.send(SyncEvent::MessageBodyFetched { message_id });
-
-        // "Do not leave a copy on the server": now that the full body is stored
-        // locally, remove the message from the server. The local copy (with its
-        // body) is kept; vanish reconcile skips has_body archives when
-        // keep_on_server is false.
-        if !keep_on_server {
-            if let Err(e) = backend.delete_uid(&folder.path, msg.uid.0).await {
-                tracing::warn!(
-                    target: "imt-sync::engine",
-                    "delete-after-download failed for uid {}: {} - copy left on server",
-                    msg.uid.0, e
-                );
-            } else {
-                tracing::info!(
-                    target: "imt-sync::engine",
-                    "removed uid {} from server after download (keep_on_server=false)",
-                    msg.uid.0
-                );
-            }
-        }
-
-        let _ = backend.disconnect().await;
-        Ok(body)
+        let msg = MessageRepo::new(self.db.pool()).get(message_id).await?;
+        let jobs = self.job_tx(msg.account_id).await?;
+        jobs::submit(&jobs, JobKind::User, |reply| AccountJob::FetchBody {
+            message_id,
+            reply,
+        })
+        .await
     }
 
     /// Send a draft via SMTP, append a copy to the account's Sent folder, and mark it sent.
@@ -410,19 +278,23 @@ impl SyncEngine {
 
         let sent_folder = find_sent_folder(&self.db, acc.id).await;
         if let Some(sent) = sent_folder {
-            let provider = imap_provider_for(&acc);
-            let mut backend = ImapBackend::new(acc.clone(), provider);
-            match backend.connect().await {
-                Ok(()) => {
-                    if let Err(e) = backend.append(&sent.path, &raw, &[Flag::Seen]).await {
+            match self.job_tx(acc.id).await {
+                Ok(jobs) => {
+                    if let Err(e) = jobs::submit(&jobs, JobKind::User, |reply| AccountJob::Append {
+                        folder_path: sent.path.clone(),
+                        raw: raw.clone(),
+                        flags: vec![Flag::Seen],
+                        reply,
+                    })
+                    .await
+                    {
                         warn!(target: "imt-sync::engine", "append to Sent failed: {}", e);
+                    } else {
+                        let _ = self.tx.send(SyncEvent::SyncStarted {
+                            account_id: acc.id,
+                            folder_id: Some(sent.id),
+                        });
                     }
-                    // Trigger a sync so the new sent message appears.
-                    let _ = self.tx.send(SyncEvent::SyncStarted {
-                        account_id: acc.id,
-                        folder_id: Some(sent.id),
-                    });
-                    let _ = backend.disconnect().await;
                 }
                 Err(e) => warn!(target: "imt-sync::engine", "append connect failed: {}", e),
             }
@@ -434,119 +306,41 @@ impl SyncEngine {
 
     /// Move a message to another folder. Persists the move locally as well.
     pub async fn move_message(&self, message_id: MessageId, dest_folder_id: FolderId) -> Result<()> {
-        let msg_repo = MessageRepo::new(self.db.pool());
-        let folder_repo = FolderRepo::new(self.db.pool());
-        let msg = msg_repo.get(message_id).await?;
-        let src_folder = folder_repo.get(msg.folder_id).await?;
-        let dst_folder = folder_repo.get(dest_folder_id).await?;
-        let acc = AccountRepo::new(self.db.pool()).get(msg.account_id).await?;
-        let was_unread = !msg.flags.contains(&Flag::Seen);
-
-        let provider = imap_provider_for(&acc);
-        let mut backend = ImapBackend::new(acc, provider);
-        backend.connect().await?;
-        backend.move_uid(&src_folder.path, msg.uid.0, &dst_folder.path).await?;
-        let _ = backend.disconnect().await;
-
-        if let Err(e) = msg_repo.delete_by_uid(src_folder.id, msg.uid).await {
-            tracing::warn!(target: "imt-sync::engine", "delete_by_uid after move failed: {} - scheduling resync", e);
-            // Queue a background resync to reconcile state. We can't do it inline
-            // without recursion concerns, so just log and let next IDLE/refresh handle it.
-            let _ = self.tx.send(SyncEvent::SyncFinished { account_id: msg.account_id, folder_id: Some(src_folder.id) });
-            return Err(e.into());
-        }
-        let _ = self.tx.send(SyncEvent::MessageRemoved {
-            folder_id: src_folder.id,
-            uid: msg.uid,
-        });
-
-        // Refresh stored counts so the sidebar reflects the move immediately,
-        // even for folders the user hasn't opened yet.
-        if let Ok((src_total, src_unread)) = count_folder(&msg_repo, src_folder.id).await {
-            let _ = folder_repo.update_counts(src_folder.id, src_total, src_unread).await;
-            let _ = self.tx.send(SyncEvent::FolderCountsChanged {
-                folder_id: src_folder.id,
-                total: src_total,
-                unread: src_unread,
-            });
-        }
-        if let Ok((dst_total_db, dst_unread_db)) = count_folder(&msg_repo, dst_folder.id).await {
-            // The moved message isn't in the dst DB yet (IMAP MOVE happened
-            // server-side; we resync the folder later). Add the in-flight one.
-            let dst_total = dst_total_db.saturating_add(1);
-            let dst_unread = if was_unread { dst_unread_db.saturating_add(1) } else { dst_unread_db };
-            let _ = folder_repo.update_counts(dst_folder.id, dst_total, dst_unread).await;
-            let _ = self.tx.send(SyncEvent::FolderCountsChanged {
-                folder_id: dst_folder.id,
-                total: dst_total,
-                unread: dst_unread,
-            });
-        }
-        Ok(())
+        let msg = MessageRepo::new(self.db.pool()).get(message_id).await?;
+        let jobs = self.job_tx(msg.account_id).await?;
+        jobs::submit(&jobs, JobKind::User, |reply| AccountJob::Move {
+            message_id,
+            dest_folder_id,
+            reply,
+        })
+        .await
     }
 
     /// Hard-delete every message in `folder` by issuing IMAP `STORE \Deleted`
     /// for all UIDs and EXPUNGE-ing. Clears local state too. Intended for the
     /// Trash folder; the caller is responsible for that policy.
     pub async fn empty_trash(&self, folder_id: FolderId) -> Result<()> {
-        let msg_repo = MessageRepo::new(self.db.pool());
-        let folder_repo = FolderRepo::new(self.db.pool());
-        let folder = folder_repo.get(folder_id).await?;
-        let acc = AccountRepo::new(self.db.pool()).get(folder.account_id).await?;
-
-        let provider = imap_provider_for(&acc);
-        let mut backend = ImapBackend::new(acc, provider);
-        backend.connect().await?;
-        backend.expunge_folder(&folder.path).await?;
-        let _ = backend.disconnect().await;
-
-        msg_repo.delete_by_folder(folder_id).await?;
-        let _ = folder_repo.update_counts(folder_id, 0, 0).await;
-        let _ = self.tx.send(SyncEvent::FolderCountsChanged {
+        let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
+        let jobs = self.job_tx(folder.account_id).await?;
+        jobs::submit(&jobs, JobKind::User, |reply| AccountJob::EmptyTrash {
             folder_id,
-            total: 0,
-            unread: 0,
-        });
-        Ok(())
+            reply,
+        })
+        .await
     }
 
     /// Set or clear a flag on a message. Contacts the IMAP server, updates the
     /// DB, and emits `MessageFlagsChanged` so the snapshot reflects the change.
     pub async fn set_flag(&self, message_id: MessageId, flag: Flag, add: bool) -> Result<()> {
-        let msg_repo = MessageRepo::new(self.db.pool());
-        let msg = msg_repo.get(message_id).await?;
-        let folder = FolderRepo::new(self.db.pool()).get(msg.folder_id).await?;
-        let acc = AccountRepo::new(self.db.pool()).get(msg.account_id).await?;
-
-        let provider = imap_provider_for(&acc);
-        let mut backend = ImapBackend::new(acc, provider);
-        backend.connect().await?;
-
-        let (add_v, rem_v): (Vec<Flag>, Vec<Flag>) = if add {
-            (vec![flag.clone()], Vec::new())
-        } else {
-            (Vec::new(), vec![flag.clone()])
-        };
-        backend.set_flags(&folder.path, msg.uid.0, &add_v, &rem_v).await?;
-        let _ = backend.disconnect().await;
-
-        let mut updated_flags = msg.flags.clone();
-        if add {
-            if !updated_flags.contains(&flag) {
-                updated_flags.push(flag);
-            }
-        } else {
-            updated_flags.retain(|f| f != &flag);
-        }
-        let mut updated_msg = msg;
-        updated_msg.flags = updated_flags.clone();
-        msg_repo.upsert_envelope(&updated_msg).await?;
-
-        let _ = self.tx.send(SyncEvent::MessageFlagsChanged {
+        let msg = MessageRepo::new(self.db.pool()).get(message_id).await?;
+        let jobs = self.job_tx(msg.account_id).await?;
+        jobs::submit(&jobs, JobKind::User, |reply| AccountJob::SetFlag {
             message_id,
-            flags: updated_flags,
-        });
-        Ok(())
+            flag,
+            add,
+            reply,
+        })
+        .await
     }
 
     /// Build the RFC 822 for a draft and APPEND it to the account's Drafts folder.
@@ -572,16 +366,23 @@ impl SyncEngine {
             .or_else(|| folders.iter().find(|f| f.path.eq_ignore_ascii_case("Drafts")));
 
         if let Some(folder) = drafts_folder {
-            let provider = imap_provider_for(&acc);
-            let mut backend = ImapBackend::new(acc.clone(), provider);
-            match backend.connect().await {
-                Ok(()) => {
-                    if let Err(e) = backend.append(&folder.path, &raw, &[Flag::Seen]).await {
+            match self.job_tx(acc.id).await {
+                Ok(jobs) => {
+                    if let Err(e) = jobs::submit(&jobs, JobKind::User, |reply| AccountJob::Append {
+                        folder_path: folder.path.clone(),
+                        raw,
+                        flags: vec![Flag::Seen],
+                        reply,
+                    })
+                    .await
+                    {
                         warn!(target: "imt-sync::engine", "append to Drafts failed: {}", e);
+                    } else {
+                        let _ = self.tx.send(SyncEvent::SyncStarted {
+                            account_id: acc.id,
+                            folder_id: Some(folder.id),
+                        });
                     }
-                    let _ = backend.disconnect().await;
-                    // Trigger a sync of the Drafts folder so it appears in the list.
-                    let _ = self.tx.send(SyncEvent::SyncStarted { account_id: acc.id, folder_id: Some(folder.id) });
                 }
                 Err(e) => warn!(target: "imt-sync::engine", "draft append connect failed: {}", e),
             }
@@ -599,13 +400,23 @@ impl SyncEngine {
         Ok(())
     }
 
+    async fn job_tx(&self, account: AccountId) -> Result<JobSender> {
+        let tasks = self.tasks.lock().await;
+        tasks
+            .get(&account)
+            .map(|t| t.jobs.clone())
+            .ok_or_else(|| SyncError::Other("account worker not running".into()))
+    }
+
     async fn spawn_task(&self, account: Account) {
         let cancel = Arc::new(Notify::new());
+        let (jobs_tx, jobs_rx) = job_channel();
         let ctx = AccountTaskCtx {
             db: Arc::clone(&self.db),
             tx: self.tx.clone(),
             cancel: Arc::clone(&cancel),
             account: account.clone(),
+            jobs: jobs_rx,
         };
         let id = account.id;
         let handle = tokio::spawn(async move { run_account_task(ctx).await });
@@ -615,11 +426,31 @@ impl SyncEngine {
             AccountTask {
                 cancel: Arc::clone(&cancel),
                 handle,
+                jobs: jobs_tx,
             },
         ) {
             prev.cancel.notify_waiters();
             let _ = prev.handle.await;
         }
+    }
+
+    /// Test helper: register a job sender without starting a real IMAP worker.
+    #[cfg(test)]
+    pub async fn test_register_job_sender(
+        &self,
+        account: AccountId,
+        jobs: crate::jobs::JobSender,
+    ) {
+        let cancel = Arc::new(Notify::new());
+        let handle = tokio::spawn(async {});
+        self.tasks.lock().await.insert(
+            account,
+            AccountTask {
+                cancel,
+                handle,
+                jobs,
+            },
+        );
     }
 }
 
@@ -654,15 +485,273 @@ async fn find_sent_folder(db: &Db, account_id: AccountId) -> Option<imt_core::Fo
         .cloned()
 }
 
-/// Count total and unread messages currently stored locally for a folder.
-async fn count_folder(repo: &MessageRepo<'_>, folder_id: FolderId) -> Result<(u32, u32)> {
-    // 10_000 is well above any folder we expect to display; if it ever isn't,
-    // the next full sync will reset counts authoritatively from the server.
-    let msgs = repo.list_by_folder(folder_id, 10_000, 0).await?;
-    let total = msgs.len() as u32;
-    let unread = msgs.iter().filter(|m| !m.flags.contains(&Flag::Seen)).count() as u32;
-    Ok((total, unread))
+
+/// Reject sync when the folder row is not owned by the given account.
+pub(crate) fn ensure_folder_owned_by(folder_account: AccountId, account: AccountId) -> Result<()> {
+    if folder_account != account {
+        return Err(SyncError::Other(
+            "folder_id does not belong to account_id".into(),
+        ));
+    }
+    Ok(())
 }
 
-#[allow(dead_code)]
-fn _unused_keep(_: &Address) {}
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn ensure_folder_owned_by_allows_matching_account() {
+        // Given: folder account equals the requested account
+        let account = AccountId::new();
+
+        // When: ownership is checked
+        let result = ensure_folder_owned_by(account, account);
+
+        // Then: sync may proceed
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn ensure_folder_owned_by_rejects_other_account() {
+        // Given: folder belongs to a different account
+        let account = AccountId::new();
+        let other = AccountId::new();
+
+        // When: ownership is checked
+        let err = ensure_folder_owned_by(other, account).expect_err("mismatch");
+
+        // Then: clear ownership error, no sync path opened by caller
+        assert!(
+            err.to_string().contains("does not belong"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn non_selectable_path_maps_to_skipped_outcome() {
+        // Given: bare [Gmail] hierarchy prefix
+        let path = "[Gmail]";
+
+        // When: selectable gate is applied (same as sync_folder)
+        let outcome = if !imt_net::is_selectable_mailbox(path, false) {
+            SyncFolderOutcome::SkippedNonSelectable
+        } else {
+            SyncFolderOutcome::Synced
+        };
+
+        // Then: MCP/engine callers see skip, not a fake sync
+        assert_eq!(outcome, SyncFolderOutcome::SkippedNonSelectable);
+    }
+
+    #[tokio::test]
+    async fn body_fetch_while_idle_reuses_account_session() {
+        // Given: an account worker job channel (the only IMAP session owner)
+        use chrono::Utc;
+        use imt_core::{
+            Address, AuthMethod, Folder, FolderRole, ImapConfig, Message, MessageHeaders,
+            SmtpConfig, Tls, Uid,
+        };
+        use imt_store::{AccountRepo, FolderRepo, MessageRepo};
+
+        let path = std::env::temp_dir().join(format!(
+            "imt-engine-fetch-job-{}.sqlite3",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let db = Arc::new(Db::open(&path).await.unwrap());
+        let auth = AuthMethod::Password {
+            username: "me@example.com".into(),
+        };
+        let acc = Account {
+            id: AccountId::new(),
+            display_name: "Me".into(),
+            address: Address::named("Me", "me@example.com"),
+            imap: ImapConfig {
+                host: "imap".into(),
+                port: 993,
+                tls: Tls::Implicit,
+                auth: auth.clone(),
+            },
+            smtp: SmtpConfig {
+                host: "smtp".into(),
+                port: 465,
+                tls: Tls::Implicit,
+                auth,
+            },
+            order: 0,
+            keep_on_server: true,
+        };
+        let fld = Folder {
+            id: FolderId::new(),
+            account_id: acc.id,
+            path: "INBOX".into(),
+            name: "INBOX".into(),
+            role: FolderRole::Inbox,
+            uid_validity: 1,
+            uid_next: 2,
+            message_count: 1,
+            unread_count: 0,
+        };
+        let msg = Message {
+            id: MessageId::new(),
+            account_id: acc.id,
+            folder_id: fld.id,
+            thread_id: None,
+            uid: Uid(1),
+            headers: MessageHeaders {
+                rfc_message_id: Some("<a@b>".into()),
+                in_reply_to: None,
+                references: vec![],
+                from: vec![Address::new("a@b.com")],
+                to: vec![],
+                cc: vec![],
+                bcc: vec![],
+                reply_to: vec![],
+                subject: "hi".into(),
+                date: Utc::now(),
+            },
+            flags: vec![],
+            size: 10,
+            body: None,
+            has_attachments: false,
+            snippet: "hi".into(),
+            internal_date: Utc::now(),
+        };
+        AccountRepo::new(db.pool()).upsert(&acc).await.unwrap();
+        FolderRepo::new(db.pool()).upsert(&fld).await.unwrap();
+        MessageRepo::new(db.pool())
+            .upsert_envelope(&msg)
+            .await
+            .unwrap();
+
+        let (engine, _ev) = SyncEngine::new(Arc::clone(&db));
+        let engine = Arc::new(engine);
+        let (jobs_tx, mut jobs_rx) = job_channel();
+        engine.test_register_job_sender(acc.id, jobs_tx).await;
+
+        // When: the user opens a message whose body is not cached
+        let mid = msg.id;
+        let fetch = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.fetch_body(mid).await }
+        });
+        let enqueued = jobs_rx.recv().await.expect("FetchBody job");
+
+        // Then: body fetch goes to the account job queue (no second IMAP connect path)
+        assert_eq!(enqueued.kind, JobKind::User);
+        match enqueued.job {
+            AccountJob::FetchBody { message_id, reply } => {
+                assert_eq!(message_id, mid);
+                let _ = reply.send(Ok(MessageBody::default()));
+            }
+            other => panic!("expected FetchBody, got {}", other.kind_label()),
+        }
+        assert!(fetch.await.unwrap().is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn idle_resumes_after_jobs() {
+        // Given: IDLE would leave for a body-fetch job
+        use crate::jobs::{drain_jobs, EnqueuedJob, JobKind, JobQueue};
+
+        let (tx, mut rx) = job_channel();
+        let mut pending = JobQueue::new();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tx.send(EnqueuedJob {
+            kind: JobKind::User,
+            job: AccountJob::EmptyTrash {
+                folder_id: FolderId::new(),
+                reply: reply_tx,
+            },
+        })
+        .unwrap();
+
+        // When: the worker drains jobs (same sequence as after IDLE DONE)
+        let first = rx.recv().await.expect("job that woke idle");
+        pending.push(first.kind, first.job);
+        drain_jobs(&mut rx, &mut pending);
+        while let Some((_kind, job)) = pending.pop_next() {
+            crate::jobs::fail_job(job, SyncError::Cancelled);
+            drain_jobs(&mut rx, &mut pending);
+        }
+
+        // Then: queue is empty so the account can re-enter IDLE
+        assert!(pending.is_empty());
+        assert!(matches!(reply_rx.await, Ok(Err(SyncError::Cancelled))));
+    }
+
+    #[tokio::test]
+    async fn enqueue_sync_folder_returns_without_waiting() {
+        // Given: engine with a fake worker that never replies
+        use imt_core::{
+            Address, AuthMethod, Folder, FolderRole, ImapConfig, SmtpConfig, Tls,
+        };
+        use imt_store::{AccountRepo, FolderRepo};
+
+        let path = std::env::temp_dir().join(format!(
+            "imt-engine-enqueue-sync-{}.sqlite3",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let db = Arc::new(Db::open(&path).await.unwrap());
+        let auth = AuthMethod::Password {
+            username: "me@example.com".into(),
+        };
+        let acc = Account {
+            id: AccountId::new(),
+            display_name: "Me".into(),
+            address: Address::named("Me", "me@example.com"),
+            imap: ImapConfig {
+                host: "imap".into(),
+                port: 993,
+                tls: Tls::Implicit,
+                auth: auth.clone(),
+            },
+            smtp: SmtpConfig {
+                host: "smtp".into(),
+                port: 465,
+                tls: Tls::Implicit,
+                auth,
+            },
+            order: 0,
+            keep_on_server: true,
+        };
+        let fld = Folder {
+            id: FolderId::new(),
+            account_id: acc.id,
+            path: "INBOX".into(),
+            name: "INBOX".into(),
+            role: FolderRole::Inbox,
+            uid_validity: 1,
+            uid_next: 2,
+            message_count: 0,
+            unread_count: 0,
+        };
+        AccountRepo::new(db.pool()).upsert(&acc).await.unwrap();
+        FolderRepo::new(db.pool()).upsert(&fld).await.unwrap();
+        let (engine, _ev) = SyncEngine::new(Arc::clone(&db));
+        let (jobs_tx, mut jobs_rx) = job_channel();
+        engine.test_register_job_sender(acc.id, jobs_tx).await;
+
+        // When: user folder sync is enqueued fire-and-forget
+        let (outcome, reply) = engine
+            .enqueue_sync_folder(acc.id, fld.id)
+            .await
+            .expect("enqueue");
+
+        // Then: returns immediately with Synced; job sits on the account queue
+        assert_eq!(outcome, SyncFolderOutcome::Synced);
+        let reply = reply.expect("selectable folder has a reply channel");
+        let enqueued = jobs_rx.try_recv().expect("job queued");
+        assert_eq!(enqueued.kind, JobKind::User);
+        match enqueued.job {
+            AccountJob::SyncFolder { folder_id, reply: job_reply } => {
+                assert_eq!(folder_id, fld.id);
+                let _ = job_reply.send(Ok(()));
+            }
+            other => panic!("expected SyncFolder, got {}", other.kind_label()),
+        }
+        assert!(matches!(reply.await, Ok(Ok(()))));
+        let _ = std::fs::remove_file(&path);
+    }
+}

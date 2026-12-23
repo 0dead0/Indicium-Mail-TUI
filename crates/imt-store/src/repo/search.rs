@@ -1,6 +1,6 @@
 //! FTS5-backed message search with optional `after:` / `before:` date filters.
 
-use imt_core::{parse_search_query, AccountId, MessageId};
+use imt_core::{is_empty_search, parse_search_query, AccountId, MessageId};
 use sqlx::QueryBuilder;
 use sqlx::Row;
 use sqlx::Sqlite;
@@ -29,7 +29,9 @@ impl<'a> SearchRepo<'a> {
         limit: u32,
     ) -> Result<Vec<MessageId>> {
         let parsed = parse_search_query(query);
-        if parsed.text.is_empty() && parsed.after.is_none() && parsed.before.is_none() {
+        // Effective-empty ("" or only ignored bad tokens) → no rows (do not dump recent mail).
+        // Date-only queries still run below (bounds set ⇒ not empty).
+        if is_empty_search(&parsed) {
             return Ok(Vec::new());
         }
 
@@ -371,6 +373,67 @@ mod after_date_tests {
 
         // Then: after:nope is ignored and the remaining query still runs
         assert_eq!(ids, vec![hit.id]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn bad_after_token_alone_returns_no_rows() {
+        // Given: cached messages and a query that is only an ignored date token
+        let path = tmp_db_path();
+        let db = Db::open(&path).await.unwrap();
+        let acc = account();
+        let fld = folder(acc.id);
+        AccountRepo::new(db.pool()).upsert(&acc).await.unwrap();
+        FolderRepo::new(db.pool()).upsert(&fld).await.unwrap();
+        let mrepo = MessageRepo::new(db.pool());
+
+        let mut hit = envelope(acc.id, fld.id, 1, Utc::now());
+        hit.headers.subject = "alone".into();
+        hit.snippet = "alone".into();
+        mrepo.upsert_envelope(&hit).await.unwrap();
+
+        // When: search is after:nope
+        let ids = SearchRepo::new(db.pool())
+            .query(None, "after:nope", 50)
+            .await
+            .unwrap();
+
+        // Then: effective-empty store/MCP search returns no rows (not an unfiltered dump)
+        assert!(ids.is_empty());
+        assert!(
+            MessageRepo::new(db.pool()).get(hit.id).await.is_ok(),
+            "message still in store"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn spaced_after_applies_date_bound() {
+        // Given: messages straddling a local day
+        let path = tmp_db_path();
+        let db = Db::open(&path).await.unwrap();
+        let acc = account();
+        let fld = folder(acc.id);
+        AccountRepo::new(db.pool()).upsert(&acc).await.unwrap();
+        FolderRepo::new(db.pool()).upsert(&fld).await.unwrap();
+        let mrepo = MessageRepo::new(db.pool());
+
+        let day_start = local_midnight(2024, 6, 15);
+        let before = envelope(acc.id, fld.id, 1, day_start - chrono::Duration::seconds(1));
+        let on_or_after = envelope(acc.id, fld.id, 2, day_start);
+        mrepo.upsert_envelope(&before).await.unwrap();
+        mrepo.upsert_envelope(&on_or_after).await.unwrap();
+
+        // When: search is after: YYYY-MM-DD (space after colon)
+        let ids = SearchRepo::new(db.pool())
+            .query(None, "after: 2024-06-15", 50)
+            .await
+            .unwrap();
+
+        // Then: same as after:2024-06-15
+        assert_eq!(ids, vec![on_or_after.id]);
 
         let _ = std::fs::remove_file(&path);
     }

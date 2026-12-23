@@ -20,6 +20,18 @@ pub trait DataSource: Send + Sync {
     fn messages(&self, folder: FolderId) -> Vec<Message>;
     /// Full body for a message, fetched on demand.
     fn message_body(&self, message: MessageId) -> Option<MessageBody>;
+    /// Return a cached body only (no IMAP / network fetch). Default: `message_body`.
+    fn cached_message_body(&self, message: MessageId) -> Option<MessageBody> {
+        self.message_body(message)
+    }
+    /// Request a body download when missing. Default: call `message_body` (side-effecting sources).
+    fn request_message_body(&self, message: MessageId) {
+        let _ = self.message_body(message);
+    }
+    /// True while a body fetch for `message` is already in flight (skip redundant retries).
+    fn is_body_fetch_in_flight(&self, _message: MessageId) -> bool {
+        false
+    }
     /// All messages in the same conversation as `message`, oldest-first.
     /// Default returns just the message itself (no threading).
     fn thread(&self, message: MessageId) -> Vec<Message> {
@@ -96,6 +108,8 @@ pub struct InMemoryDataSource {
     inner: Arc<Mutex<InnerStore>>,
     /// Recorded `refresh` calls (newest last). For tests.
     refreshes: Arc<Mutex<Vec<(Option<AccountId>, Option<FolderId>)>>>,
+    /// Recorded `request_message_body` calls (newest last). For tests.
+    body_requests: Arc<Mutex<Vec<MessageId>>>,
 }
 
 impl InMemoryDataSource {
@@ -104,6 +118,7 @@ impl InMemoryDataSource {
         Self {
             inner: Arc::new(Mutex::new(InnerStore::default())),
             refreshes: Arc::new(Mutex::new(Vec::new())),
+            body_requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -117,6 +132,22 @@ impl InMemoryDataSource {
     /// Drain recorded `refresh` invocations (test helper).
     pub fn take_refreshes(&self) -> Vec<(Option<AccountId>, Option<FolderId>)> {
         std::mem::take(&mut *self.refreshes.lock().unwrap())
+    }
+
+    /// Drain recorded body-fetch requests (test helper).
+    pub fn take_body_requests(&self) -> Vec<MessageId> {
+        std::mem::take(&mut *self.body_requests.lock().unwrap())
+    }
+
+    /// Drop every cached / embedded body so tests can observe fetch requests.
+    pub fn strip_bodies_for_tests(&self) {
+        let mut store = self.inner.lock().unwrap();
+        store.bodies.clear();
+        for msgs in store.messages.values_mut() {
+            for m in msgs.iter_mut() {
+                m.body = None;
+            }
+        }
     }
 
     /// Resolve a special-role folder for the account that owns `message`.
@@ -162,6 +193,63 @@ impl InMemoryDataSource {
                 return;
             }
         }
+    }
+
+    /// Test helper: set IMAP INTERNALDATE for a message (any folder).
+    pub fn set_test_internal_date(&self, id: MessageId, date: chrono::DateTime<chrono::Utc>) {
+        let mut store = self.inner.lock().unwrap();
+        for msgs in store.messages.values_mut() {
+            if let Some(m) = msgs.iter_mut().find(|m| m.id == id) {
+                m.internal_date = date;
+                return;
+            }
+        }
+    }
+
+    /// Insert a simple envelope into a folder (test helper).
+    pub fn insert_test_message(&self, folder_id: FolderId, subject: &str) -> MessageId {
+        use chrono::Utc;
+        use imt_core::{Flag, Message, MessageHeaders, Uid};
+        let mut store = self.inner.lock().unwrap();
+        let account_id = store
+            .folders
+            .iter()
+            .find_map(|(aid, fs)| fs.iter().any(|f| f.id == folder_id).then_some(*aid))
+            .expect("folder belongs to an account");
+        let uid = store
+            .messages
+            .get(&folder_id)
+            .map(|ms| ms.iter().map(|m| m.uid.0).max().unwrap_or(0) + 1)
+            .unwrap_or(1);
+        let id = MessageId::new();
+        let now = Utc::now();
+        let msg = Message {
+            id,
+            account_id,
+            folder_id,
+            thread_id: None,
+            uid: Uid(uid),
+            headers: MessageHeaders {
+                rfc_message_id: Some(format!("<test-{uid}@example.com>")),
+                in_reply_to: None,
+                references: Vec::new(),
+                from: vec![Address::new("test@example.com")],
+                to: Vec::new(),
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: Vec::new(),
+                subject: subject.to_string(),
+                date: now,
+            },
+            flags: vec![Flag::Seen],
+            size: 10,
+            body: None,
+            has_attachments: false,
+            snippet: subject.to_string(),
+            internal_date: now,
+        };
+        store.messages.entry(folder_id).or_default().push(msg);
+        id
     }
 
     fn seed(&self) {
@@ -229,8 +317,17 @@ impl DataSource for InMemoryDataSource {
     }
 
     fn message_body(&self, message: MessageId) -> Option<MessageBody> {
+        self.cached_message_body(message)
+    }
+
+    fn cached_message_body(&self, message: MessageId) -> Option<MessageBody> {
         let store = self.inner.lock().unwrap();
         store.bodies.get(&message).cloned()
+    }
+
+    fn request_message_body(&self, message: MessageId) {
+        self.body_requests.lock().unwrap().push(message);
+        let _ = self.cached_message_body(message);
     }
 
     fn thread(&self, message: MessageId) -> Vec<Message> {
@@ -386,19 +483,11 @@ impl DataSource for InMemoryDataSource {
 
     fn search(&self, query: &str) -> Vec<MessageId> {
         let parsed = imt_core::parse_search_query(query);
-        if parsed.text.is_empty() && parsed.after.is_none() && parsed.before.is_none() {
-            return Vec::new();
-        }
-        let text = parsed.text.to_lowercase();
         let store = self.inner.lock().unwrap();
         let mut out = Vec::new();
         for msgs in store.messages.values() {
             for m in msgs {
                 if !imt_core::matches_date_bounds(m.internal_date, parsed.after, parsed.before) {
-                    continue;
-                }
-                if text.is_empty() {
-                    out.push(m.id);
                     continue;
                 }
                 let hay = format!(
@@ -407,7 +496,7 @@ impl DataSource for InMemoryDataSource {
                     m.headers.from.iter().map(|a| a.format()).collect::<Vec<_>>().join(" "),
                     m.snippet,
                 );
-                if hay.to_lowercase().contains(&text) {
+                if imt_core::matches_search_text(&hay, &parsed.text) {
                     out.push(m.id);
                 }
             }
@@ -834,5 +923,62 @@ mod tests {
 
         // Then: only the on-or-after message is returned
         assert_eq!(ids, vec![kept_id]);
+    }
+
+    #[test]
+    fn search_multi_token_requires_all_tokens() {
+        // Given: an inbox message whose subject contains "Invoice" but not "december"
+        let ds = InMemoryDataSource::sample();
+        let acc = ds.accounts()[0].id;
+        let inbox = ds
+            .folders(acc)
+            .into_iter()
+            .find(|f| f.role == FolderRole::Inbox)
+            .unwrap()
+            .id;
+        let hit_id;
+        {
+            let mut store = ds.inner.lock().unwrap();
+            let msgs = store.messages.get_mut(&inbox).unwrap();
+            msgs[0].headers.subject = "Invoice from Alice".into();
+            msgs[0].snippet = "please review".into();
+            hit_id = msgs[0].id;
+            for m in msgs.iter_mut().skip(1) {
+                m.headers.subject = "unrelated".into();
+                m.snippet = "unrelated".into();
+            }
+        }
+
+        // When: search is invoice december
+        let both = ds.search("invoice december");
+        // Then: AND fails
+        assert!(both.is_empty());
+
+        // When: search is invoice alice
+        let either = ds.search("invoice alice");
+        // Then: both tokens match the same message
+        assert_eq!(either, vec![hit_id]);
+    }
+
+    #[test]
+    fn search_after_nope_alone_returns_all() {
+        // Given: sample messages
+        let ds = InMemoryDataSource::sample();
+        let all: usize = ds
+            .accounts()
+            .iter()
+            .map(|a| {
+                ds.folders(a.id)
+                    .into_iter()
+                    .map(|f| ds.messages(f.id).len())
+                    .sum::<usize>()
+            })
+            .sum();
+
+        // When: search is after:nope
+        let ids = ds.search("after:nope");
+
+        // Then: ignored token leaves an unfiltered match set
+        assert_eq!(ids.len(), all);
     }
 }

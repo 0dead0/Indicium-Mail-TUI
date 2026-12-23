@@ -104,6 +104,7 @@ async fn dispatch_tool(
         "move_message" => tools::move_::move_message(ctx, args).await,
         "delete_message" => tools::move_::delete_message(ctx, args).await,
         "mark_as_spam" => tools::move_::mark_as_spam(ctx, args).await,
+        "sync_folder" => tools::sync::sync_folder(ctx, args).await,
         _ => Err(anyhow::anyhow!("unknown tool: {name}")),
     }
 }

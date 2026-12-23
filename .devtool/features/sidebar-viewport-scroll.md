@@ -1,12 +1,13 @@
 ---
 id: "sidebar-viewport-scroll"
-status: "review"
+status: "ops"
 priority: "high"
 assignee: null
 epic: null
 dueDate: null
 created: "2026-09-30T10:22:00.000Z"
-modified: "2026-09-30T10:27:00.000Z"
+modified: "2026-11-23T22:50:55.550Z"
+completedAt: null
 labels: ["tui", "sidebar", "bug"]
 order: "a1"
 ---
@@ -37,9 +38,10 @@ Same class of bug as done `message-list-scroll`.
 ## Implementation notes
 
 - `App.sidebar_offset` + stateful `List` in `ui/sidebar.rs` (`selected_row` flat index, `highlight_style`).
-- `sidebar_target_at` skips rows before `sidebar_offset`.
+- `sidebar_target_at` skips rows before `sidebar_offset`; ignores bottom border / below-pane rows (same for `message_at_row`).
+- `clamp_sidebar_offset` on tick refresh, collapse (`toggle_account_expanded` / ←), empty list.
 - CHANGELOG Unreleased + DOCUMENTATION mouse note.
-- Tests: `scrolled_sidebar_*` in `app::mouse_tests` (8 mouse_tests green via `./manage.sh test -p imt-tui --lib mouse_tests`).
+- Review follow-ups (2026-11-23): stale Acc1 row assertion (sample folder count), offset clamp, pane-bottom hit-test, `TestBackend` viewport-follow + `selected_row` unit tests.
 
 ## Out of scope
 
@@ -58,4 +60,17 @@ Same class of bug as done `message-list-scroll`.
   When: sidebar_target_at is asked for the top border row  
   Then: it returns None
 
-Not covered here: paint/viewport follow (manual smoke).
+- Name: sidebar_bottom_border_does_not_map_to_a_row / list_bottom_border_does_not_map_to_a_message  
+  Given: short pane height  
+  When: hit-testing the bottom border  
+  Then: None
+
+- Name: collapsing_account_clamps_sidebar_offset  
+  Given: large sidebar_offset on expanded account 0  
+  When: account collapses  
+  Then: offset fits remaining flat rows
+
+- Name: selected_row_maps_account_header_and_folder / render_scrolls_viewport_to_keep_selection_visible  
+  Given: short TestBackend sidebar  
+  When: selection is past the first screen then moved to the header  
+  Then: offset advances then returns to 0
