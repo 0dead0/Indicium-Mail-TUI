@@ -250,10 +250,18 @@ async fn run_tui(mock: bool, db_path: &std::path::Path, cfg_path: Option<PathBuf
     let engine_for_bodies = engine.clone();
     let db_for_cmds = db.clone();
     let data = SyncDataSource::new(snapshot, db, cmd_tx);
+    let command_queue_for_worker = data.command_queue.clone();
     let body_queue_for_worker = data.body_fetch_queue.clone();
     let body_queue_for_shutdown = data.body_fetch_queue.clone();
     tokio::spawn(async move {
-        command_worker(engine_for_cmds, db_for_cmds, snap_for_cmds, cmd_rx).await;
+        command_worker(
+            engine_for_cmds,
+            db_for_cmds,
+            snap_for_cmds,
+            command_queue_for_worker,
+            cmd_rx,
+        )
+        .await;
     });
     tokio::spawn(async move {
         body_fetch_worker(engine_for_bodies, snap_for_bodies, body_queue_for_worker).await;

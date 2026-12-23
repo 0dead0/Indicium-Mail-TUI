@@ -125,6 +125,7 @@ impl Snapshot {
     }
 
     /// Clear an in-flight load-more marker (e.g. if command enqueueing failed).
+    #[cfg(test)]
     pub fn cancel_load_more(&self, folder_id: FolderId) {
         self.write(|s| {
             s.loading_more.remove(&folder_id);

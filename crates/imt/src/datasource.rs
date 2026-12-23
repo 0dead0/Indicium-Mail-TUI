@@ -1,5 +1,6 @@
 //! Adapter that exposes the live `SyncEngine` + `Snapshot` as the TUI's `DataSource`.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -40,6 +41,22 @@ pub enum Command {
     SyncAll,
     Move { message_id: MessageId, dest_folder: FolderId },
     EmptyTrash { folder: FolderId },
+}
+
+impl Command {
+    fn status_label(&self) -> &'static str {
+        match self {
+            Command::AddAccount { .. } => "adding account",
+            Command::UpdateAccount { .. } => "updating account",
+            Command::DeleteAccount { .. } => "deleting account",
+            Command::SaveDraft(_) => "saving draft",
+            Command::Send(_) => "sending",
+            Command::SetFlag { .. } => "updating",
+            Command::SyncFolder { .. } | Command::SyncAccount { .. } | Command::SyncAll => "syncing",
+            Command::Move { .. } => "moving",
+            Command::EmptyTrash { .. } => "emptying trash",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -119,6 +136,12 @@ impl BodyFetchQueue {
         state.in_flight == Some(id) || state.pending == Some(id)
     }
 
+    /// Number of queued or in-flight body fetches (0, 1, or 2 in latest-wins mode).
+    pub fn pending_count(&self) -> usize {
+        let state = self.inner.lock().unwrap();
+        usize::from(state.pending.is_some()) + usize::from(state.in_flight.is_some())
+    }
+
     /// Currently queued (unstarted) message id, if any.
     #[cfg(test)]
     pub fn pending(&self) -> Option<MessageId> {
@@ -136,6 +159,7 @@ pub struct SyncDataSource {
     pub db: Arc<Db>,
     pub rt: tokio::runtime::Handle,
     pub commands: mpsc::UnboundedSender<Command>,
+    pub command_queue: Arc<Mutex<VecDeque<&'static str>>>,
     pub body_fetch_queue: BodyFetchQueue,
 }
 
@@ -150,8 +174,19 @@ impl SyncDataSource {
             db,
             rt: tokio::runtime::Handle::current(),
             commands,
+            command_queue: Arc::new(Mutex::new(VecDeque::new())),
             body_fetch_queue: BodyFetchQueue::new(),
         }
+    }
+
+    fn enqueue_command(&self, cmd: Command) -> Result<()> {
+        let mut q = self.command_queue.lock().unwrap();
+        q.push_back(cmd.status_label());
+        if self.commands.send(cmd).is_err() {
+            q.pop_back();
+            anyhow::bail!("engine channel closed");
+        }
+        Ok(())
     }
 
     fn folder_role_for(&self, message: MessageId, role: FolderRole) -> anyhow::Result<FolderId> {
@@ -241,20 +276,16 @@ impl DataSource for SyncDataSource {
     }
 
     fn save_draft(&self, draft: &Draft) -> Result<()> {
-        self.commands.send(Command::SaveDraft(draft.clone()))
-            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
-        Ok(())
+        self.enqueue_command(Command::SaveDraft(draft.clone()))
     }
 
     fn send(&self, draft: &Draft) -> Result<()> {
-        self.commands.send(Command::Send(draft.clone()))
-            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
-        Ok(())
+        self.enqueue_command(Command::Send(draft.clone()))
     }
 
     fn mark_read(&self, message: MessageId) {
         self.snapshot.mark_local_read(message);
-        let _ = self.commands.send(Command::SetFlag { message_id: message, flag: Flag::Seen, add: true });
+        let _ = self.enqueue_command(Command::SetFlag { message_id: message, flag: Flag::Seen, add: true });
     }
 
     fn set_seen(&self, message: MessageId, seen: bool) {
@@ -270,7 +301,7 @@ impl DataSource for SyncDataSource {
                 }
             }
         });
-        let _ = self.commands.send(Command::SetFlag { message_id: message, flag: Flag::Seen, add: seen });
+        let _ = self.enqueue_command(Command::SetFlag { message_id: message, flag: Flag::Seen, add: seen });
     }
 
     fn toggle_flag(&self, message: MessageId) {
@@ -291,15 +322,13 @@ impl DataSource for SyncDataSource {
                 }
             }
         });
-        let _ = self.commands.send(Command::SetFlag { message_id: message, flag: Flag::Flagged, add: desired });
+        let _ = self.enqueue_command(Command::SetFlag { message_id: message, flag: Flag::Flagged, add: desired });
     }
 
     fn move_message(&self, message: MessageId, dest_folder: FolderId) -> anyhow::Result<()> {
         // Send the engine command first; if the channel is closed we abort
         // without mutating the snapshot, so the UI stays consistent.
-        self.commands
-            .send(Command::Move { message_id: message, dest_folder })
-            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
+        self.enqueue_command(Command::Move { message_id: message, dest_folder })?;
         let src_folder = self.snapshot.read(|s| {
             s.messages_by_folder.iter()
                 .find(|(_, msgs)| msgs.iter().any(|m| m.id == message))
@@ -332,9 +361,7 @@ impl DataSource for SyncDataSource {
                 }
             }
         });
-        self.commands
-            .send(Command::EmptyTrash { folder })
-            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
+        self.enqueue_command(Command::EmptyTrash { folder })?;
         Ok(())
     }
 
@@ -347,13 +374,11 @@ impl DataSource for SyncDataSource {
         let junk_id = self.folder_role_for(message, FolderRole::Junk)?;
         // Enqueue before mutating the snapshot so a closed channel cannot leave
         // a local $Junk flag with no engine command.
-        self.commands
-            .send(Command::SetFlag {
-                message_id: message,
-                flag: Flag::spam(),
-                add: true,
-            })
-            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
+        self.enqueue_command(Command::SetFlag {
+            message_id: message,
+            flag: Flag::spam(),
+            add: true,
+        })?;
         self.snapshot.write(|s| {
             for msgs in s.messages_by_folder.values_mut() {
                 if let Some(m) = msgs.iter_mut().find(|m| m.id == message) {
@@ -377,7 +402,7 @@ impl DataSource for SyncDataSource {
                 }
             }
         });
-        let _ = self.commands.send(Command::SetFlag {
+        let _ = self.enqueue_command(Command::SetFlag {
             message_id: message,
             flag: Flag::spam(),
             add: false,
@@ -426,8 +451,7 @@ impl DataSource for SyncDataSource {
         let account = form.into_account(order);
         let id = account.id;
         self.snapshot.add_local_account(account.clone());
-        self.commands.send(Command::AddAccount { account, password, oauth_exchange })
-            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
+        self.enqueue_command(Command::AddAccount { account, password, oauth_exchange })?;
         Ok(id)
     }
 
@@ -443,9 +467,7 @@ impl DataSource for SyncDataSource {
                 s.accounts[pos] = account.clone();
             }
         });
-        self.commands
-            .send(Command::UpdateAccount { account, password })
-            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
+        self.enqueue_command(Command::UpdateAccount { account, password })?;
         Ok(())
     }
 
@@ -454,14 +476,15 @@ impl DataSource for SyncDataSource {
             s.accounts.retain(|a| a.id != id);
             s.folders_by_account.remove(&id);
         });
-        self.commands
-            .send(Command::DeleteAccount { id })
-            .map_err(|_| anyhow::anyhow!("engine channel closed"))?;
+        self.enqueue_command(Command::DeleteAccount { id })?;
         Ok(())
     }
 
     fn status(&self) -> String {
-        self.snapshot.read(|s| s.status.clone())
+        let base = self.snapshot.read(|s| s.status.clone());
+        let pending_fetches = self.body_fetch_queue.pending_count();
+        let pending_commands = self.command_queue.lock().unwrap();
+        format_status(&base, &pending_commands, pending_fetches)
     }
 
     fn pop_notification(&self) -> Option<String> {
@@ -474,7 +497,7 @@ impl DataSource for SyncDataSource {
             (Some(a), None) => Command::SyncAccount { account: a },
             _ => Command::SyncAll,
         };
-        let _ = self.commands.send(cmd);
+        let _ = self.enqueue_command(cmd);
     }
 
     fn load_more_messages(&self, folder: FolderId) {
@@ -554,15 +577,82 @@ async fn enqueue_bulk_sync(
     }
 }
 
+struct CommandGuard<'a> {
+    queue: &'a Mutex<VecDeque<&'static str>>,
+}
+
+impl Drop for CommandGuard<'_> {
+    fn drop(&mut self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.pop_front();
+    }
+}
+
+fn is_quiet_base_status(base_status: &str) -> bool {
+    base_status.is_empty()
+        || base_status.eq_ignore_ascii_case("idle")
+        || base_status.eq_ignore_ascii_case("connected")
+}
+
+fn format_command_queue(base_status: &str, pending_commands: &VecDeque<&'static str>) -> Option<String> {
+    let base_is_syncing = base_status.eq_ignore_ascii_case("syncing");
+    let cmds: Vec<&'static str> = pending_commands
+        .iter()
+        .copied()
+        .filter(|&label| !(base_is_syncing && label == "syncing"))
+        .collect();
+    let first = *cmds.first()?;
+    if cmds.len() == 1 {
+        return Some(first.to_string());
+    }
+    if cmds.iter().all(|&c| c == first) {
+        if first == "syncing" {
+            Some("syncing".to_string())
+        } else {
+            Some(format!("{first} ({})", cmds.len()))
+        }
+    } else {
+        Some(format!("{first} (+{})", cmds.len() - 1))
+    }
+}
+
+fn format_status(
+    base_status: &str,
+    pending_commands: &VecDeque<&'static str>,
+    pending_fetches: usize,
+) -> String {
+    if pending_commands.is_empty() && pending_fetches == 0 {
+        return base_status.to_string();
+    }
+    let mut parts = Vec::with_capacity(3);
+    if !is_quiet_base_status(base_status) {
+        parts.push(base_status.to_string());
+    }
+    if let Some(cmd_label) = format_command_queue(base_status, pending_commands) {
+        parts.push(cmd_label);
+    }
+    if pending_fetches > 0 {
+        let fetch_label = if pending_fetches == 1 {
+            "fetching body".to_string()
+        } else {
+            format!("fetching ({pending_fetches})")
+        };
+        parts.push(fetch_label);
+    }
+    parts.join(" · ")
+}
+
 /// Handle commands by dispatching to the `SyncEngine`. Runs until the
 /// command channel is closed.
 pub async fn command_worker(
     engine: Arc<SyncEngine>,
     db: Arc<Db>,
     snapshot: Snapshot,
+    command_queue: Arc<Mutex<VecDeque<&'static str>>>,
     mut rx: mpsc::UnboundedReceiver<Command>,
 ) {
     while let Some(cmd) = rx.recv().await {
+        let _guard = CommandGuard { queue: &command_queue };
         match cmd {
             Command::AddAccount { account, password, oauth_exchange } => {
                 let id = account.id;
@@ -1214,6 +1304,169 @@ mod tests {
             "must not leave $Junk on the local message after a failed enqueue"
         );
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use imt_core::{Address, DraftId, DraftKind};
+
+    struct StatusHarness {
+        snapshot: Snapshot,
+        command_queue: Arc<Mutex<VecDeque<&'static str>>>,
+        body_queue: BodyFetchQueue,
+    }
+
+    fn given_harness_with_status(status: &str) -> StatusHarness {
+        let snapshot = Snapshot::new();
+        snapshot.set_status(status);
+        StatusHarness {
+            snapshot,
+            command_queue: Arc::new(Mutex::new(VecDeque::new())),
+            body_queue: BodyFetchQueue::new(),
+        }
+    }
+
+    fn current_status(h: &StatusHarness) -> String {
+        let base = h.snapshot.read(|s| s.status.clone());
+        let cmds = h.command_queue.lock().unwrap();
+        format_status(&base, &cmds, h.body_queue.pending_count())
+    }
+
+    fn when_body_fetch_queued(h: &StatusHarness, id: MessageId) {
+        h.body_queue.enqueue(id);
+    }
+
+    async fn when_worker_claims_body(h: &StatusHarness) -> MessageId {
+        h.body_queue.next().await.expect("queued body fetch")
+    }
+
+    fn when_body_fetch_completes(h: &StatusHarness, id: MessageId) {
+        h.body_queue.complete(id);
+    }
+
+    fn when_command_queued(h: &StatusHarness, cmd: &Command) {
+        h.command_queue.lock().unwrap().push_back(cmd.status_label());
+    }
+
+    fn when_command_finishes(h: &StatusHarness) {
+        CommandGuard { queue: &h.command_queue };
+    }
+
+    fn then_status_is(h: &StatusHarness, expected: &str) {
+        assert_eq!(current_status(h), expected);
+    }
+
+    fn sample_draft() -> Draft {
+        let now = chrono::Utc::now();
+        Draft {
+            id: DraftId::new(),
+            account_id: AccountId::new(),
+            kind: DraftKind::New,
+            in_reply_to: None,
+            from: Address::new("alice@example.com"),
+            to: vec![Address::new("bob@example.com")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "hi".to_string(),
+            body_text: "hello".to_string(),
+            attachments: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn body_fetch_transitions_from_idle_to_fetching_and_back_to_idle() {
+        // Verifies that a queued/in-flight FetchBody shows "fetching body" instead of "idle",
+        // shows "fetching (2)" when another fetch replaces pending while one is in flight,
+        // and returns to "idle" once drained.
+        let h = given_harness_with_status("idle");
+        let (msg1, msg2) = (MessageId::new(), MessageId::new());
+
+        when_body_fetch_queued(&h, msg1);
+        then_status_is(&h, "fetching body");
+
+        let claimed1 = when_worker_claims_body(&h).await;
+        assert_eq!(claimed1, msg1);
+        then_status_is(&h, "fetching body");
+
+        when_body_fetch_queued(&h, msg2);
+        then_status_is(&h, "fetching (2)");
+
+        when_body_fetch_completes(&h, msg1);
+        then_status_is(&h, "fetching body");
+
+        let claimed2 = when_worker_claims_body(&h).await;
+        assert_eq!(claimed2, msg2);
+        when_body_fetch_completes(&h, msg2);
+        then_status_is(&h, "idle");
+    }
+
+    #[tokio::test]
+    async fn sync_finishing_during_body_fetch_keeps_fetching_until_done() {
+        // Verifies that SyncFinished while a FetchBody is active transitions from
+        // "syncing · fetching body" to "fetching body", returning to "idle" only after completion.
+        let h = given_harness_with_status("syncing");
+        let msg = MessageId::new();
+
+        when_body_fetch_queued(&h, msg);
+        then_status_is(&h, "syncing · fetching body");
+
+        h.snapshot.set_status("idle");
+        then_status_is(&h, "fetching body");
+
+        let _ = when_worker_claims_body(&h).await;
+        when_body_fetch_completes(&h, msg);
+        then_status_is(&h, "idle");
+    }
+
+    #[test]
+    fn non_idle_connection_statuses_are_preserved_during_body_fetch() {
+        // Verifies that "connecting" and "disconnected: ..." are preserved alongside active fetches
+        // and restored once the fetch finishes.
+        for base in ["connecting", "disconnected: connection reset"] {
+            let h = given_harness_with_status(base);
+            when_body_fetch_queued(&h, MessageId::new());
+            then_status_is(&h, &format!("{base} · fetching body"));
+        }
+    }
+
+    #[test]
+    fn queued_non_fetch_commands_show_active_status_without_duplicating_syncing() {
+        // Verifies that queued send/move/flag/refresh commands reflect active work and clear via CommandGuard.
+        let h = given_harness_with_status("idle");
+
+        when_command_queued(&h, &Command::Send(sample_draft()));
+        then_status_is(&h, "sending");
+        when_command_finishes(&h);
+        then_status_is(&h, "idle");
+
+        when_command_queued(&h, &Command::Move { message_id: MessageId::new(), dest_folder: FolderId::new() });
+        when_command_queued(&h, &Command::SetFlag { message_id: MessageId::new(), flag: Flag::Seen, add: true });
+        then_status_is(&h, "moving (+1)");
+        when_command_finishes(&h);
+        when_command_finishes(&h);
+        then_status_is(&h, "idle");
+
+        h.snapshot.set_status("syncing");
+        when_command_queued(&h, &Command::SyncAll);
+        then_status_is(&h, "syncing");
+    }
+
+    #[tokio::test]
+    async fn body_fetch_loop_clears_status_after_fetch_completes() {
+        // Verifies that run_body_fetch_loop drains pending fetches back to "idle".
+        let h = given_harness_with_status("idle");
+        let msg = MessageId::new();
+
+        when_body_fetch_queued(&h, msg);
+        then_status_is(&h, "fetching body");
+
+        h.body_queue.close();
+        run_body_fetch_loop(h.body_queue.clone(), |_| async {}).await;
+        then_status_is(&h, "idle");
     }
 }
 

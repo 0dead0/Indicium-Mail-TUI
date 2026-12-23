@@ -706,10 +706,25 @@ fn mime_for_path(path: &std::path::Path) -> String {
 }
 
 impl App {
-    /// Whether the backend is currently doing work (sync / connect / refresh / fetch).
+    /// Whether the backend is currently doing work (sync / connect / refresh / fetch / command queue).
     pub fn is_busy(&self) -> bool {
         let s = self.backend_status.to_lowercase();
-        s.contains("sync") || s.contains("connect") || s.contains("refresh") || s.contains("fetch")
+        s.split('·').map(str::trim).any(|part| {
+            part.starts_with("sync")
+                || part == "connecting"
+                || part.starts_with("refresh")
+                || part.starts_with("fetch")
+                || part.starts_with("send")
+                || part.starts_with("sav")
+                || part.starts_with("mov")
+                || part.starts_with("empty")
+                || part.starts_with("updat")
+                || part.starts_with("add")
+                || part.starts_with("delet")
+        })
+    }
+    fn sync_backend_status(&mut self) {
+        self.backend_status = self.data.status();
     }
     /// Single-character spinner frame for "loading" states.
     pub fn spinner_frame(&self) -> char {
@@ -1166,6 +1181,7 @@ impl App {
             self.body_fetch_pending = None;
             self.body_fetch_after_tick = None;
             self.data.request_message_body(id);
+            self.sync_backend_status();
             if self.body_fetch_awaiting == Some(id) {
                 self.body_fetch_retries = self.body_fetch_retries.saturating_add(1);
             } else {
@@ -1233,6 +1249,7 @@ impl App {
             return;
         }
         self.data.request_message_body(id);
+        self.sync_backend_status();
         if self.body_fetch_awaiting == Some(id) {
             self.body_fetch_retries = self.body_fetch_retries.saturating_add(1);
         } else {
@@ -1271,7 +1288,7 @@ impl App {
         self.maybe_open_pending_folder();
         self.maybe_request_pending_body();
         self.maybe_rearm_body_fetch();
-        self.backend_status = self.data.status();
+        self.sync_backend_status();
         self.poll_ai_reply();
         // Drain one notification per tick and surface it as a toast.
         if self.status.is_empty() {
@@ -1663,7 +1680,8 @@ impl App {
                 let folder = self.current_folder().map(|f| f.id);
                 self.data.refresh(acc, folder);
                 self.set_status("refreshing...");
-                self.backend_status = "refreshing".into();
+                let st = self.data.status();
+                self.backend_status = if st.is_empty() { "refreshing".into() } else { st };
             }
             KeyAction::OpenSettings => self.open_settings(),
             KeyAction::CancelSettings => {
@@ -3392,6 +3410,7 @@ impl App {
         taken.sync_to_draft(&accounts);
         match self.data.send(&taken.draft) {
             Ok(()) => {
+                self.sync_backend_status();
                 self.status = "Sent".into();
                 self.mode = Mode::Normal;
             }
@@ -3408,7 +3427,10 @@ impl App {
         if let Some(c) = self.compose.as_mut() {
             c.sync_to_draft(&accounts);
             match self.data.save_draft(&c.draft) {
-                Ok(()) => self.status = "Draft saved".into(),
+                Ok(()) => {
+                    self.sync_backend_status();
+                    self.status = "Draft saved".into();
+                }
                 Err(e) => self.status = format!("Save failed: {e}"),
             }
         }
@@ -5027,5 +5049,269 @@ mod search_list_filter_tests {
 
         // Then: no rows match (AND semantics, not a single substring of the whole query)
         assert!(a.messages.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+    use crate::data::InMemoryDataSource;
+    use imt_core::{Draft, MessageBody, MessageId};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct FakeQueueDataSource {
+        inner: InMemoryDataSource,
+        state: Arc<Mutex<FakeQueueState>>,
+    }
+
+    struct FakeQueueState {
+        base_status: String,
+        uncached: HashSet<MessageId>,
+        in_flight_bodies: HashSet<MessageId>,
+        active_command: Option<&'static str>,
+    }
+
+    impl FakeQueueDataSource {
+        fn with_second_message_uncached() -> (Self, MessageId) {
+            let inner = InMemoryDataSource::sample();
+            let acc = inner.accounts()[0].id;
+            let inbox = inner.folders(acc)[0].id;
+            let second_msg = inner.messages(inbox)[1].id;
+            let mut uncached = HashSet::new();
+            uncached.insert(second_msg);
+            (
+                Self {
+                    inner,
+                    state: Arc::new(Mutex::new(FakeQueueState {
+                        base_status: "idle".to_string(),
+                        uncached,
+                        in_flight_bodies: HashSet::new(),
+                        active_command: None,
+                    })),
+                },
+                second_msg,
+            )
+        }
+
+        fn set_base_status(&self, status: &str) {
+            self.state.lock().unwrap().base_status = status.to_string();
+        }
+
+        fn complete_body_fetch(&self, id: MessageId) {
+            let mut st = self.state.lock().unwrap();
+            st.uncached.remove(&id);
+            st.in_flight_bodies.remove(&id);
+        }
+
+        fn complete_command(&self) {
+            self.state.lock().unwrap().active_command = None;
+        }
+    }
+
+    impl DataSource for FakeQueueDataSource {
+        fn accounts(&self) -> Vec<Account> { self.inner.accounts() }
+        fn folders(&self, account: AccountId) -> Vec<imt_core::Folder> { self.inner.folders(account) }
+        fn messages(&self, folder: FolderId) -> Vec<Message> {
+            let uncached = self.state.lock().unwrap().uncached.clone();
+            self.inner
+                .messages(folder)
+                .into_iter()
+                .map(|mut m| {
+                    if uncached.contains(&m.id) {
+                        m.body = None;
+                    }
+                    m
+                })
+                .collect()
+        }
+        fn message_body(&self, message: MessageId) -> Option<MessageBody> {
+            self.cached_message_body(message)
+        }
+        fn cached_message_body(&self, message: MessageId) -> Option<MessageBody> {
+            if self.state.lock().unwrap().uncached.contains(&message) {
+                return None;
+            }
+            self.inner.message_body(message)
+        }
+        fn request_message_body(&self, message: MessageId) {
+            let mut st = self.state.lock().unwrap();
+            if st.uncached.contains(&message) {
+                st.in_flight_bodies.insert(message);
+            }
+        }
+        fn is_body_fetch_in_flight(&self, message: MessageId) -> bool {
+            self.state.lock().unwrap().in_flight_bodies.contains(&message)
+        }
+        fn save_draft(&self, draft: &Draft) -> anyhow::Result<()> {
+            self.state.lock().unwrap().active_command = Some("saving draft");
+            self.inner.save_draft(draft)
+        }
+        fn send(&self, draft: &Draft) -> anyhow::Result<()> {
+            self.state.lock().unwrap().active_command = Some("sending");
+            self.inner.send(draft)
+        }
+        fn mark_read(&self, message: MessageId) {
+            self.state.lock().unwrap().active_command = Some("updating");
+            self.inner.mark_read(message);
+        }
+        fn toggle_flag(&self, message: MessageId) {
+            self.state.lock().unwrap().active_command = Some("updating");
+            self.inner.toggle_flag(message);
+        }
+        fn search(&self, query: &str) -> Vec<MessageId> { self.inner.search(query) }
+        fn status(&self) -> String {
+            let st = self.state.lock().unwrap();
+            let mut parts = Vec::new();
+            if st.base_status != "idle" && !st.base_status.is_empty() && st.base_status != "connected" {
+                parts.push(st.base_status.clone());
+            }
+            if let Some(cmd) = st.active_command {
+                parts.push(cmd.to_string());
+            }
+            match st.in_flight_bodies.len() {
+                0 => {}
+                1 => parts.push("fetching body".to_string()),
+                n => parts.push(format!("fetching ({n})")),
+            }
+            if parts.is_empty() {
+                st.base_status.clone()
+            } else {
+                parts.join(" · ")
+            }
+        }
+    }
+
+    fn given_app_with_uncached_second_message() -> (App, FakeQueueDataSource, MessageId) {
+        let (ds, uncached_id) = FakeQueueDataSource::with_second_message_uncached();
+        let app = App::new(Arc::new(ds.clone()));
+        (app, ds, uncached_id)
+    }
+
+    fn given_app_with_compose_open() -> (App, FakeQueueDataSource) {
+        let (mut app, ds, _) = given_app_with_uncached_second_message();
+        app.start_compose_new();
+        (app, ds)
+    }
+
+    fn when_user_opens_next_message(app: &mut App) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+    }
+
+    fn when_user_sends_compose(app: &mut App) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    }
+
+    fn when_backend_status_changes_and_app_ticks(app: &mut App, ds: &FakeQueueDataSource, status: &str) {
+        ds.set_base_status(status);
+        app.tick();
+    }
+
+    fn when_fetch_completes_and_app_ticks(app: &mut App, ds: &FakeQueueDataSource, id: MessageId) {
+        ds.complete_body_fetch(id);
+        app.tick();
+    }
+
+    fn when_command_completes_and_app_ticks(app: &mut App, ds: &FakeQueueDataSource) {
+        ds.complete_command();
+        app.tick();
+    }
+
+    fn when_status_bar_renders(app: &App) -> String {
+        let backend = TestBackend::new(220, 1);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| crate::ui::status::render(f, f.area(), app)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect::<String>()
+    }
+
+    fn then_app_status_and_busy_are(app: &App, expected_status: &str, expected_busy: bool) {
+        assert_eq!(app.backend_status, expected_status);
+        assert_eq!(app.is_busy(), expected_busy, "unexpected is_busy() for {expected_status:?}");
+    }
+
+    fn then_rendered_bar_contains(rendered: &str, expected: &str) {
+        assert!(rendered.contains(expected), "rendered status bar {rendered:?} missing {expected:?}");
+    }
+
+    fn then_rendered_bar_excludes_spinner(rendered: &str, app: &App) {
+        assert!(!rendered.contains(app.spinner_frame()), "rendered idle bar unexpectedly contained spinner: {rendered:?}");
+    }
+
+    #[test]
+    fn opening_uncached_message_immediately_shows_fetching_and_returns_to_idle_when_done() {
+        // Verifies that opening an uncached message updates backend_status to "fetching body"
+        // immediately (without a 250ms tick delay) and returns to "idle" once the fetch finishes.
+        let (mut app, ds, uncached_id) = given_app_with_uncached_second_message();
+
+        when_user_opens_next_message(&mut app);
+        then_app_status_and_busy_are(&app, "fetching body", true);
+
+        when_fetch_completes_and_app_ticks(&mut app, &ds, uncached_id);
+        then_app_status_and_busy_are(&app, "idle", false);
+    }
+
+    #[test]
+    fn sending_draft_immediately_shows_sending_until_worker_finishes() {
+        // Verifies that sending a draft updates backend_status to "sending" immediately
+        // and returns to "idle" on the tick after background send completes.
+        let (mut app, ds) = given_app_with_compose_open();
+
+        when_user_sends_compose(&mut app);
+        then_app_status_and_busy_are(&app, "sending", true);
+
+        when_command_completes_and_app_ticks(&mut app, &ds);
+        then_app_status_and_busy_are(&app, "idle", false);
+    }
+
+    #[test]
+    fn tick_marks_app_busy_for_active_queue_states_without_connection_false_positives() {
+        // Verifies that App::is_busy() is true across active fetch/sync/command states,
+        // and false for "idle", "connected", and "disconnected: ..." states.
+        let (mut app, ds, _) = given_app_with_uncached_second_message();
+
+        for busy in [
+            "fetching body",
+            "fetching (2)",
+            "syncing",
+            "syncing · fetching (2)",
+            "connecting",
+            "disconnected: eof · fetching body",
+            "sending",
+            "saving draft",
+            "moving",
+            "emptying trash",
+            "updating",
+        ] {
+            when_backend_status_changes_and_app_ticks(&mut app, &ds, busy);
+            then_app_status_and_busy_are(&app, busy, true);
+        }
+
+        for quiet in ["idle", "connected", "disconnected: fetch timeout"] {
+            when_backend_status_changes_and_app_ticks(&mut app, &ds, quiet);
+            then_app_status_and_busy_are(&app, quiet, false);
+        }
+    }
+
+    #[test]
+    fn status_bar_renders_spinner_and_queue_state_when_busy_and_idle_when_drained() {
+        // Verifies that ui::status::render displays the spinner and active fetch state while busy,
+        // and renders "idle" without a spinner once the queue drains.
+        let (mut app, ds, _) = given_app_with_uncached_second_message();
+
+        when_backend_status_changes_and_app_ticks(&mut app, &ds, "syncing · fetching (2)");
+        let busy_bar = when_status_bar_renders(&app);
+        then_rendered_bar_contains(&busy_bar, &format!("{} syncing · fetching (2)", app.spinner_frame()));
+
+        when_backend_status_changes_and_app_ticks(&mut app, &ds, "idle");
+        let idle_bar = when_status_bar_renders(&app);
+        then_rendered_bar_contains(&idle_bar, " idle ");
+        then_rendered_bar_excludes_spinner(&idle_bar, &app);
     }
 }
