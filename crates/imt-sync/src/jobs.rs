@@ -21,6 +21,29 @@ pub enum JobKind {
     Background,
 }
 
+/// All callers waiting for the same folder sync.
+#[derive(Default)]
+pub struct SyncReplies(Vec<oneshot::Sender<Result<()>>>);
+
+impl From<oneshot::Sender<Result<()>>> for SyncReplies {
+    fn from(reply: oneshot::Sender<Result<()>>) -> Self {
+        Self(vec![reply])
+    }
+}
+
+impl SyncReplies {
+    pub(crate) fn send(mut self, result: Result<()>) {
+        if self.0.len() == 1 {
+            let _ = self.0.pop().unwrap().send(result);
+            return;
+        }
+        let shared = result.map_err(std::sync::Arc::new);
+        for reply in self.0 {
+            let _ = reply.send(shared.clone().map_err(SyncError::Shared));
+        }
+    }
+}
+
 /// IMAP work executed on the account worker's single session.
 pub enum AccountJob {
     /// Download and persist a message body.
@@ -31,7 +54,7 @@ pub enum AccountJob {
     /// Envelope-sync one folder.
     SyncFolder {
         folder_id: FolderId,
-        reply: oneshot::Sender<Result<()>>,
+        reply: SyncReplies,
     },
     /// Add or remove a flag on a message.
     SetFlag {
@@ -149,18 +172,55 @@ impl AccountJob {
 
 /// Pull every pending channel message into the priority queue.
 /// Newer `FetchBody` jobs cancel older queued `FetchBody` ones (latest-wins).
+/// Duplicate `SyncFolder` jobs for the same folder are coalesced.
 pub fn drain_jobs(rx: &mut JobReceiver, queue: &mut JobQueue<AccountJob>) {
     while let Ok(EnqueuedJob { kind, job }) = rx.try_recv() {
         push_coalesced(queue, kind, job);
     }
 }
 
-/// Enqueue `job`, cancelling any waiting `FetchBody` when `job` is a newer body fetch.
-pub fn push_coalesced(queue: &mut JobQueue<AccountJob>, kind: JobKind, job: AccountJob) {
-    if matches!(job, AccountJob::FetchBody { .. }) {
-        cancel_queued_fetch_bodies(queue);
+/// Join requests that arrived during this sync before publishing its result.
+pub(crate) fn join_folder_waiters(
+    rx: &mut JobReceiver,
+    queue: &mut JobQueue<AccountJob>,
+    folder: FolderId,
+    replies: &mut SyncReplies,
+) {
+    while let Ok(EnqueuedJob { kind, job }) = rx.try_recv() {
+        match job {
+            AccountJob::SyncFolder { folder_id, reply } if folder_id == folder => {
+                replies.0.extend(reply.0);
+            }
+            other => push_coalesced(queue, kind, other),
+        }
     }
-    queue.push(kind, job);
+}
+
+pub fn push_coalesced(queue: &mut JobQueue<AccountJob>, kind: JobKind, job: AccountJob) {
+    let AccountJob::SyncFolder { folder_id, reply } = job else {
+        if matches!(job, AccountJob::FetchBody { .. }) {
+            cancel_queued_fetch_bodies(queue);
+        }
+        queue.push(kind, job);
+        return;
+    };
+
+    let same_folder = |job: &AccountJob| matches!(job, AccountJob::SyncFolder { folder_id: id, .. } if *id == folder_id);
+    if let Some(AccountJob::SyncFolder { reply: waiting, .. }) =
+        queue.user.iter_mut().find(|job| same_folder(job))
+    {
+        waiting.0.extend(reply.0);
+    } else if let Some(index) = queue.background.iter().position(same_folder) {
+        if let AccountJob::SyncFolder { reply: waiting, .. } = &mut queue.background[index] {
+            waiting.0.extend(reply.0);
+        }
+        if kind == JobKind::User {
+            let promoted = queue.background.remove(index).unwrap();
+            queue.user.push_back(promoted);
+        }
+    } else {
+        queue.push(kind, AccountJob::SyncFolder { folder_id, reply });
+    }
 }
 
 fn cancel_queued_fetch_bodies(queue: &mut JobQueue<AccountJob>) {
@@ -244,8 +304,8 @@ pub fn fail_job(job: AccountJob, err: SyncError) {
         AccountJob::FetchBody { reply, .. } => {
             let _ = reply.send(Err(err));
         }
-        AccountJob::SyncFolder { reply, .. }
-        | AccountJob::SetFlag { reply, .. }
+        AccountJob::SyncFolder { reply, .. } => reply.send(Err(err)),
+        AccountJob::SetFlag { reply, .. }
         | AccountJob::Move { reply, .. }
         | AccountJob::EmptyTrash { reply, .. }
         | AccountJob::Append { reply, .. } => {
@@ -450,5 +510,150 @@ mod tests {
         }
         let _ = reply_b_rx;
         assert!(q.is_empty());
+    }
+
+    fn given_sync_folder_job(folder_id: FolderId) -> (AccountJob, oneshot::Receiver<Result<()>>) {
+        let (reply, rx) = oneshot::channel();
+        (
+            AccountJob::SyncFolder {
+                folder_id,
+                reply: reply.into(),
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn duplicate_queued_sync_folder_for_same_folder_coalesces_to_one() {
+        // Given: SyncFolder for folder A is already queued
+        let folder_a = FolderId::new();
+        let (job1, mut rx1) = given_sync_folder_job(folder_a);
+        let (job2, mut rx2) = given_sync_folder_job(folder_a);
+        let mut q = JobQueue::new();
+        push_coalesced(&mut q, JobKind::Background, job1);
+
+        // When: another SyncFolder for folder A is enqueued
+        push_coalesced(&mut q, JobKind::Background, job2);
+
+        // Then: only one SyncFolder remains queued and both callers are still waiting
+        assert_eq!(q.background_len(), 1);
+        assert_eq!(q.user_len(), 0);
+        assert_eq!(
+            rx2.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Empty
+        );
+        assert!(rx1.try_recv().is_err()); // original still pending
+    }
+
+    #[test]
+    fn sync_folder_for_different_folders_both_stay_queued() {
+        // Given: SyncFolder for folder A is queued
+        let folder_a = FolderId::new();
+        let folder_b = FolderId::new();
+        let (job_a, _rx_a) = given_sync_folder_job(folder_a);
+        let (job_b, _rx_b) = given_sync_folder_job(folder_b);
+        let mut q = JobQueue::new();
+        push_coalesced(&mut q, JobKind::Background, job_a);
+
+        // When: SyncFolder for folder B is enqueued
+        push_coalesced(&mut q, JobKind::Background, job_b);
+
+        // Then: both folders remain queued
+        assert_eq!(q.background_len(), 2);
+    }
+
+    #[test]
+    fn user_sync_folder_promotes_queued_background_sync_for_same_folder() {
+        // Given: background SyncFolder for folder A is waiting in the queue
+        let folder_a = FolderId::new();
+        let (bg_job, mut bg_rx) = given_sync_folder_job(folder_a);
+        let (user_job, mut user_rx) = given_sync_folder_job(folder_a);
+        let mut q = JobQueue::new();
+        push_coalesced(&mut q, JobKind::Background, bg_job);
+
+        // When: a manual user SyncFolder for folder A arrives
+        push_coalesced(&mut q, JobKind::User, user_job);
+
+        // Then: queue holds a single User SyncFolder for A and both callers are still waiting
+        assert_eq!(q.user_len(), 1);
+        assert_eq!(q.background_len(), 0);
+        assert_eq!(
+            bg_rx.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Empty
+        );
+        assert!(user_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn background_sync_folder_coalesces_into_queued_user_sync_for_same_folder() {
+        // Given: user SyncFolder for folder A is waiting in the queue
+        let folder_a = FolderId::new();
+        let (user_job, mut user_rx) = given_sync_folder_job(folder_a);
+        let (bg_job, mut bg_rx) = given_sync_folder_job(folder_a);
+        let mut q = JobQueue::new();
+        push_coalesced(&mut q, JobKind::User, user_job);
+
+        // When: a background auto-refresh SyncFolder for folder A arrives
+        push_coalesced(&mut q, JobKind::Background, bg_job);
+
+        // Then: queue keeps the single User SyncFolder and both callers are still waiting
+        assert_eq!(q.user_len(), 1);
+        assert_eq!(q.background_len(), 0);
+        assert_eq!(
+            bg_rx.try_recv().unwrap_err(),
+            oneshot::error::TryRecvError::Empty
+        );
+        assert!(user_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn fetch_body_is_not_starved_behind_queued_auto_refresh_sync_folders() {
+        // Given: auto-refresh SyncFolder jobs queued in the Background lane
+        let mut q = JobQueue::new();
+        let (s1, _r1) = given_sync_folder_job(FolderId::new());
+        let (s2, _r2) = given_sync_folder_job(FolderId::new());
+        push_coalesced(&mut q, JobKind::Background, s1);
+        push_coalesced(&mut q, JobKind::Background, s2);
+
+        // When: user requests FetchBody
+        let (body_reply, _body_rx) = oneshot::channel();
+        push_coalesced(
+            &mut q,
+            JobKind::User,
+            AccountJob::FetchBody {
+                message_id: MessageId::new(),
+                reply: body_reply,
+            },
+        );
+
+        // Then: FetchBody is dequeued before any queued auto-refresh SyncFolder
+        let (kind, job) = q.pop_next().expect("next job");
+        assert_eq!(kind, JobKind::User);
+        assert_eq!(job.kind_label(), "FetchBody");
+    }
+
+    #[test]
+    fn queued_sync_failure_reaches_both_callers() {
+        // Given a promoted sync with two waiting callers.
+        let folder = FolderId::new();
+        let (first, mut a) = given_sync_folder_job(folder);
+        let (second, mut b) = given_sync_folder_job(folder);
+        let mut queue = JobQueue::new();
+        push_coalesced(&mut queue, JobKind::Background, first);
+        push_coalesced(&mut queue, JobKind::User, second);
+
+        // When the shared job fails.
+        fail_job(
+            queue.pop_next().unwrap().1,
+            SyncError::Other("probe failed".into()),
+        );
+
+        // Then both callers receive the original failure.
+        for reply in [&mut a, &mut b] {
+            assert_eq!(
+                reply.try_recv().unwrap().unwrap_err().to_string(),
+                "probe failed"
+            );
+        }
     }
 }

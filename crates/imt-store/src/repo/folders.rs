@@ -85,6 +85,94 @@ impl<'a> FolderRepo<'a> {
         Ok(())
     }
 
+    /// Compare against a successful probe, independently of display counts and envelope progress.
+    pub async fn reconcile_is_current(
+        &self,
+        id: FolderId,
+        validity: u32,
+        next: u32,
+        count: u32,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM folder_reconcile WHERE folder_id=?
+             AND uid_validity=? AND uid_next=? AND server_count=?)",
+        )
+        .bind(uuid_bytes(&id.0))
+        .bind(validity)
+        .bind(next)
+        .bind(count)
+        .fetch_one(self.0)
+        .await?)
+    }
+
+    /// Keep a running history pass moving. A later change schedules one more pass
+    /// so deletions in the already visited part are eventually seen as well.
+    pub async fn record_reconcile(
+        &self,
+        id: FolderId,
+        validity: u32,
+        next: u32,
+        count: u32,
+        upper: Option<u32>,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO folder_reconcile(folder_id, uid_validity, uid_next, server_count, history_upper)
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT(folder_id) DO UPDATE SET
+             uid_validity=excluded.uid_validity, uid_next=excluded.uid_next, server_count=excluded.server_count,
+             history_upper=COALESCE(history_upper, excluded.history_upper),
+             repeat_upper=CASE WHEN history_upper IS NOT NULL THEN excluded.history_upper END",
+        )
+        .bind(uuid_bytes(&id.0))
+        .bind(validity)
+        .bind(next)
+        .bind(count)
+        .bind(upper)
+        .execute(self.0)
+        .await?;
+        Ok(())
+    }
+
+    /// Pick one pending folder, rotating even after an IMAP error.
+    pub async fn next_reconcile_batch(
+        &self,
+        account: AccountId,
+    ) -> Result<Option<(FolderId, u32)>> {
+        let row: Option<(Vec<u8>, u32)> = sqlx::query_as(
+            "UPDATE folder_reconcile SET last_attempt=unixepoch() WHERE folder_id=(
+                SELECT r.folder_id FROM folder_reconcile r JOIN folders f ON f.id=r.folder_id
+                WHERE f.account_id=? AND r.history_upper IS NOT NULL
+                ORDER BY r.last_attempt, r.folder_id LIMIT 1
+             ) RETURNING folder_id, history_upper",
+        )
+        .bind(uuid_bytes(&account.0))
+        .fetch_optional(self.0)
+        .await?;
+        row.map(|(bytes, upper)| {
+            let uuid = uuid_from_slice(&bytes).map_err(|e| StoreError::Other(e.to_string()))?;
+            Ok((FolderId(uuid), upper))
+        })
+        .transpose()
+    }
+
+    /// Advance only after a successful batch. At the end, consume any scheduled repeat.
+    pub async fn advance_reconcile(
+        &self,
+        id: FolderId,
+        previous_upper: u32,
+        upper: Option<u32>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE folder_reconcile SET history_upper=COALESCE(?1, repeat_upper),
+             repeat_upper=CASE WHEN ?1 IS NOT NULL THEN repeat_upper END WHERE folder_id=?2 AND history_upper=?3",
+        )
+        .bind(upper)
+        .bind(uuid_bytes(&id.0))
+        .bind(previous_upper)
+        .execute(self.0)
+        .await?;
+        Ok(())
+    }
+
     /// Whether this folder has had its one-time attachment-flag window scan.
     pub async fn attachments_scanned(&self, id: FolderId) -> Result<bool> {
         let id_bytes = uuid_bytes(&id.0);

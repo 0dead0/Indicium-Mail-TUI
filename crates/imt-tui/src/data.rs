@@ -129,6 +129,11 @@ pub trait DataSource: Send + Sync {
     }
     /// Trigger a sync. `None` arguments mean "all". Default: no-op.
     fn refresh(&self, _account: Option<AccountId>, _folder: Option<FolderId>) {}
+    /// Trigger a background sync (e.g. periodic auto-refresh) that yields to user work.
+    /// Defaults to `refresh` for simple/mock implementations.
+    fn refresh_background(&self, account: Option<AccountId>, folder: Option<FolderId>) {
+        self.refresh(account, folder);
+    }
     /// Current backend status string (e.g. "syncing", "idle", "connecting").
     /// Default: empty.
     fn status(&self) -> String { String::new() }
@@ -155,6 +160,8 @@ pub struct InMemoryDataSource {
     inner: Arc<Mutex<InnerStore>>,
     /// Recorded `refresh` calls (newest last). For tests.
     refreshes: Arc<Mutex<Vec<(Option<AccountId>, Option<FolderId>)>>>,
+    /// Recorded `refresh_background` calls (newest last). For tests.
+    background_refreshes: Arc<Mutex<Vec<(Option<AccountId>, Option<FolderId>)>>>,
     /// Recorded `load_more_messages` calls (newest last). For tests.
     load_more_calls: Arc<Mutex<Vec<FolderId>>>,
     /// Folders currently marked as loading more messages. For tests.
@@ -169,6 +176,7 @@ impl InMemoryDataSource {
         Self {
             inner: Arc::new(Mutex::new(InnerStore::default())),
             refreshes: Arc::new(Mutex::new(Vec::new())),
+            background_refreshes: Arc::new(Mutex::new(Vec::new())),
             load_more_calls: Arc::new(Mutex::new(Vec::new())),
             loading_more: Arc::new(Mutex::new(HashSet::new())),
             body_requests: Arc::new(Mutex::new(Vec::new())),
@@ -185,6 +193,11 @@ impl InMemoryDataSource {
     /// Drain recorded `refresh` invocations (test helper).
     pub fn take_refreshes(&self) -> Vec<(Option<AccountId>, Option<FolderId>)> {
         std::mem::take(&mut *self.refreshes.lock().unwrap())
+    }
+
+    /// Drain recorded `refresh_background` invocations (test helper).
+    pub fn take_background_refreshes(&self) -> Vec<(Option<AccountId>, Option<FolderId>)> {
+        std::mem::take(&mut *self.background_refreshes.lock().unwrap())
     }
 
     /// Drain recorded body-fetch requests (test helper).
@@ -570,6 +583,14 @@ impl DataSource for InMemoryDataSource {
     }
 
     fn refresh(&self, account: Option<AccountId>, folder: Option<FolderId>) {
+        self.refreshes.lock().unwrap().push((account, folder));
+    }
+
+    fn refresh_background(&self, account: Option<AccountId>, folder: Option<FolderId>) {
+        self.background_refreshes
+            .lock()
+            .unwrap()
+            .push((account, folder));
         self.refreshes.lock().unwrap().push((account, folder));
     }
 

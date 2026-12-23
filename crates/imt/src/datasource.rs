@@ -28,6 +28,7 @@ pub enum Command {
     Send(Draft),
     SetFlag { message_id: MessageId, flag: Flag, add: bool },
     SyncFolder { account: AccountId, folder: FolderId },
+    SyncFolderBackground { account: AccountId, folder: FolderId },
     SyncAccount { account: AccountId },
     SyncAll,
     Move { message_id: MessageId, dest_folder: FolderId },
@@ -43,7 +44,10 @@ impl Command {
             Command::SaveDraft(_) => "saving draft",
             Command::Send(_) => "sending",
             Command::SetFlag { .. } => "updating",
-            Command::SyncFolder { .. } | Command::SyncAccount { .. } | Command::SyncAll => "syncing",
+            Command::SyncFolder { .. }
+            | Command::SyncFolderBackground { .. }
+            | Command::SyncAccount { .. }
+            | Command::SyncAll => "syncing",
             Command::Move { .. } => "moving",
             Command::EmptyTrash { .. } => "emptying trash",
         }
@@ -405,6 +409,15 @@ impl DataSource for SyncDataSource {
         let _ = self.enqueue_command(cmd);
     }
 
+    fn refresh_background(&self, account: Option<AccountId>, folder: Option<FolderId>) {
+        let cmd = match (account, folder) {
+            (Some(a), Some(f)) => Command::SyncFolderBackground { account: a, folder: f },
+            (Some(a), None) => Command::SyncAccount { account: a },
+            _ => Command::SyncAll,
+        };
+        let _ = self.enqueue_command(cmd);
+    }
+
     fn load_more_messages(&self, folder: FolderId) {
         if self.snapshot.begin_load_more(folder) {
             let snapshot = self.snapshot.clone();
@@ -443,6 +456,20 @@ async fn enqueue_bulk_sync(
             Err(_) => {} // worker cancelled / dropped
         }
     }
+}
+
+/// Detach a `SyncFolder` reply receiver so errors surface as notifications without blocking the worker.
+fn detach_sync_reply(
+    snapshot: Snapshot,
+    reply_rx: tokio::sync::oneshot::Receiver<imt_sync::Result<()>>,
+) {
+    tokio::spawn(async move {
+        match reply_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => snapshot.push_notification(format!("Sync failed: {e}")),
+            Err(_) => {}
+        }
+    });
 }
 
 /// Handle commands by dispatching to the `SyncEngine`. Runs until the
@@ -514,19 +541,15 @@ pub async fn command_worker(
             Command::SyncFolder { account, folder } => {
                 // Enqueue and detach so FetchBody is not blocked behind folder sync.
                 match engine.enqueue_sync_folder(account, folder).await {
-                    Ok((_outcome, Some(reply_rx))) => {
-                        let snapshot = snapshot.clone();
-                        tokio::spawn(async move {
-                            match reply_rx.await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => {
-                                    snapshot.push_notification(format!("Sync failed: {e}"))
-                                }
-                                Err(_) => {}
-                            }
-                        });
-                    }
+                    Ok((_outcome, Some(reply_rx))) => detach_sync_reply(snapshot.clone(), reply_rx),
                     Ok((_, None)) => {} // non-selectable skip
+                    Err(e) => snapshot.push_notification(format!("Sync failed: {e}")),
+                }
+            }
+            Command::SyncFolderBackground { account, folder } => {
+                // Auto-refresh runs in the Background lane so FetchBody and manual actions run first.
+                match engine.enqueue_sync_folder_background(account, folder).await {
+                    Ok(reply_rx) => detach_sync_reply(snapshot.clone(), reply_rx),
                     Err(e) => snapshot.push_notification(format!("Sync failed: {e}")),
                 }
             }
@@ -935,6 +958,32 @@ mod tests {
         // Then: error is returned and local Trash messages remain intact
         assert!(err.to_string().contains("channel closed"));
         assert_eq!(ds.messages(trash_id).len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn refresh_background_enqueues_background_sync_folder_command() {
+        // Given: a SyncDataSource wired to an engine command channel
+        let (path, db) = temp_db().await;
+        let snapshot = Snapshot::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ds = SyncDataSource::new(snapshot, db, tx);
+        let acc = AccountId::new();
+        let fld = FolderId::new();
+
+        // When: refresh_background and manual refresh are called for the same folder
+        ds.refresh_background(Some(acc), Some(fld));
+        ds.refresh(Some(acc), Some(fld));
+
+        // Then: auto-refresh enqueues SyncFolderBackground and manual refresh enqueues SyncFolder
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Command::SyncFolderBackground { account, folder } if account == acc && folder == fld
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Command::SyncFolder { account, folder } if account == acc && folder == fld
+        ));
         let _ = std::fs::remove_file(&path);
     }
 }

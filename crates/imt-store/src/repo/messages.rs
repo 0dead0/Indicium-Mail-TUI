@@ -178,6 +178,22 @@ impl<'a> MessageRepo<'a> {
         Ok(out)
     }
 
+    /// One page of UID states, newest first, using the (folder_id, uid) index.
+    pub async fn uid_state_page(
+        &self,
+        folder: FolderId,
+        upper: u32,
+        limit: u32,
+    ) -> Result<Vec<UidBodyState>> {
+        let rows: Vec<(u32, bool)> = sqlx::query_as(
+            "SELECT uid, has_body FROM messages WHERE folder_id=? AND uid<=? ORDER BY uid DESC LIMIT ?",
+        ).bind(uuid_bytes(&folder.0)).bind(upper).bind(limit).fetch_all(self.0).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(uid, has_body)| UidBodyState { uid, has_body })
+            .collect())
+    }
+
     /// List messages in a folder, newest first, paged.
     pub async fn list_by_folder(
         &self,

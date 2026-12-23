@@ -19,7 +19,7 @@ use imt_store::{AccountRepo, Db, FolderRepo, MessageRepo};
 use crate::backfill::seed_backfill_cursor_if_needed;
 use crate::error::{Result, SyncError};
 use crate::purge::apply_uid_purge;
-use crate::reconcile::reconcile_vanished_uids;
+use crate::reconcile::reconcile_page;
 use crate::snippet::make_snippet;
 use crate::uid_window::{envelope_sync_range, INITIAL_SYNC_UID_WINDOW};
 
@@ -128,15 +128,31 @@ async fn finalize_folder_sync<B: MailBackend>(
         INITIAL_SYNC_UID_WINDOW,
     )
     .await;
-    let _ = reconcile_vanished_uids(
-        backend,
-        &msg_repo,
-        folder_id,
-        &folder_path,
-        keep_on_server,
-        tx,
-    )
-    .await;
+    if state.uid_validity == 0
+        || !folder_repo
+            .reconcile_is_current(folder_id, state.uid_validity, state.uid_next, state.exists)
+            .await?
+    {
+        let next = reconcile_page(
+            backend,
+            &msg_repo,
+            folder_id,
+            &folder_path,
+            keep_on_server,
+            u32::MAX,
+            tx,
+        )
+        .await?;
+        folder_repo
+            .record_reconcile(
+                folder_id,
+                state.uid_validity,
+                state.uid_next,
+                state.exists,
+                next,
+            )
+            .await?;
+    }
     let _ = tx.send(SyncEvent::FolderCountsChanged {
         folder_id,
         total: state.exists,
@@ -499,6 +515,17 @@ pub async fn execute_job<B: MailBackend>(
     account_id: AccountId,
     job: crate::jobs::AccountJob,
 ) {
+    execute_job_with_waiters(db, tx, backend, account_id, job, |_, _| {}).await;
+}
+
+pub(crate) async fn execute_job_with_waiters<B: MailBackend>(
+    db: &Db,
+    tx: &mpsc::UnboundedSender<SyncEvent>,
+    backend: &mut B,
+    account_id: AccountId,
+    job: crate::jobs::AccountJob,
+    join_waiters: impl FnOnce(FolderId, &mut crate::jobs::SyncReplies),
+) {
     use crate::jobs::AccountJob;
     let label = job.kind_label();
     let started = Instant::now();
@@ -512,8 +539,13 @@ pub async fn execute_job<B: MailBackend>(
         AccountJob::FetchBody { message_id, reply } => {
             let _ = reply.send(fetch_body(db, tx, backend, message_id).await);
         }
-        AccountJob::SyncFolder { folder_id, reply } => {
-            let _ = reply.send(sync_folder(db, tx, backend, account_id, folder_id).await);
+        AccountJob::SyncFolder {
+            folder_id,
+            mut reply,
+        } => {
+            let result = sync_folder(db, tx, backend, account_id, folder_id).await;
+            join_waiters(folder_id, &mut reply);
+            reply.send(result);
         }
         AccountJob::SetFlag {
             message_id,
@@ -558,6 +590,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use async_trait::async_trait;
+    use tokio::sync::oneshot;
 
     use imt_net::backend::{EnvelopeFetch, FolderInfo, FolderState, IdleHandle, UidRange};
     use imt_net::error::{NetError, Result as NetResult};
@@ -566,6 +599,12 @@ mod tests {
         connects: AtomicU32,
         connected: bool,
         fail_uid: Option<u32>,
+        folder_state: FolderState,
+        existing_uid_probes: std::sync::Mutex<Vec<Vec<u32>>>,
+        fail_next_probe: bool,
+        absent_uids: Vec<u32>,
+        select_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+        operations: Vec<&'static str>,
     }
 
     impl CountingBackend {
@@ -574,6 +613,17 @@ mod tests {
                 connects: AtomicU32::new(0),
                 connected: false,
                 fail_uid: None,
+                folder_state: FolderState {
+                    uid_validity: 1,
+                    uid_next: 1,
+                    exists: 0,
+                    unseen: 0,
+                },
+                existing_uid_probes: std::sync::Mutex::new(Vec::new()),
+                fail_next_probe: false,
+                absent_uids: Vec::new(),
+                select_gate: None,
+                operations: Vec::new(),
             }
         }
 
@@ -584,8 +634,19 @@ mod tests {
             }
         }
 
+        fn with_folder_state(state: FolderState) -> Self {
+            Self {
+                folder_state: state,
+                ..Self::new()
+            }
+        }
+
         fn connect_count(&self) -> u32 {
             self.connects.load(Ordering::SeqCst)
+        }
+
+        fn probed_batches(&self) -> Vec<Vec<u32>> {
+            self.existing_uid_probes.lock().unwrap().clone()
         }
     }
 
@@ -604,12 +665,12 @@ mod tests {
             Ok(vec![])
         }
         async fn select_folder(&mut self, _path: &str) -> NetResult<FolderState> {
-            Ok(FolderState {
-                uid_validity: 1,
-                uid_next: 1,
-                exists: 0,
-                unseen: 0,
-            })
+            self.operations.push("SyncFolder");
+            if let Some((started, resume)) = self.select_gate.take() {
+                started.send(()).unwrap();
+                resume.await.unwrap();
+            }
+            Ok(self.folder_state)
         }
         async fn fetch_envelopes(
             &mut self,
@@ -619,6 +680,7 @@ mod tests {
             Ok(vec![])
         }
         async fn fetch_body(&mut self, _folder: &str, uid: u32) -> NetResult<MessageBody> {
+            self.operations.push("FetchBody");
             assert!(self.connected, "fetch_body without session");
             if self.fail_uid == Some(uid) {
                 return Err(NetError::UidNotFound(uid));
@@ -634,10 +696,14 @@ mod tests {
             _folder: &str,
             uids: &[u32],
         ) -> NetResult<HashSet<u32>> {
+            self.existing_uid_probes.lock().unwrap().push(uids.to_vec());
+            if std::mem::take(&mut self.fail_next_probe) {
+                return Err(NetError::other("probe interrupted"));
+            }
             Ok(uids
                 .iter()
                 .copied()
-                .filter(|&u| self.fail_uid != Some(u))
+                .filter(|&u| self.fail_uid != Some(u) && !self.absent_uids.contains(&u))
                 .collect())
         }
         async fn set_flags(
@@ -787,7 +853,7 @@ mod tests {
             acc_id,
             crate::jobs::AccountJob::SyncFolder {
                 folder_id,
-                reply: r2,
+                reply: r2.into(),
             },
         )
         .await;
@@ -855,5 +921,353 @@ mod tests {
         assert_eq!(backend.connect_count(), 1);
         assert!(backend.connected);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_skips_reconcile_when_folder_state_unchanged() {
+        // Given: a synced folder whose server uid_validity, uid_next, and exists are unchanged
+        let uids: Vec<u32> = (1..=5).collect();
+        let (path, db, acc_id, folder_id, _msg_ids) = seed_db_with_messages(&uids).await;
+        FolderRepo::new(db.pool())
+            .mark_attachments_scanned(folder_id)
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut backend = CountingBackend::with_folder_state(FolderState {
+            uid_validity: 1,
+            uid_next: 100,
+            exists: 5,
+            unseen: 5,
+        });
+        backend.connect().await.unwrap();
+
+        // Establish a successful checkpoint before measuring the unchanged refresh.
+        sync_folder(&db, &tx, &mut backend, acc_id, folder_id)
+            .await
+            .unwrap();
+        backend.existing_uid_probes.lock().unwrap().clear();
+
+        // When: incremental sync_folder runs
+        sync_folder(&db, &tx, &mut backend, acc_id, folder_id)
+            .await
+            .unwrap();
+
+        // Then: existing_uids is not called (0 UID probes)
+        assert!(
+            backend.probed_batches().is_empty(),
+            "expected no existing_uids probe when folder state is unchanged"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn reconcile_on_large_folder_probes_only_recent_uid_window() {
+        // Given: a folder with more than INITIAL_SYNC_UID_WINDOW (500) local messages and changed exists
+        let total = INITIAL_SYNC_UID_WINDOW + 120;
+        let uids: Vec<u32> = (1..=total).collect();
+        let (path, db, acc_id, folder_id, _msg_ids) = seed_db_with_messages(&uids).await;
+        FolderRepo::new(db.pool())
+            .mark_attachments_scanned(folder_id)
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut backend = CountingBackend::with_folder_state(FolderState {
+            uid_validity: 1,
+            uid_next: total + 1,
+            exists: total - 1, // simulates an expunge so reconcile runs
+            unseen: total - 1,
+        });
+        backend.connect().await.unwrap();
+
+        // When: incremental sync_folder runs
+        sync_folder(&db, &tx, &mut backend, acc_id, folder_id)
+            .await
+            .unwrap();
+
+        // Then: existing_uids probes only the most recent INITIAL_SYNC_UID_WINDOW UIDs
+        //       and older local messages outside that window are preserved
+        let probes = backend.probed_batches();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].len(), INITIAL_SYNC_UID_WINDOW as usize);
+        assert_eq!(probes[0].last().copied(), Some(121));
+        assert_eq!(probes[0].first().copied(), Some(total));
+        let remaining = MessageRepo::new(db.pool())
+            .list_uid_states(folder_id)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), total as usize);
+        let _ = std::fs::remove_file(&path);
+    }
+    struct FolderFixture {
+        path: std::path::PathBuf,
+        db: Arc<Db>,
+        account: AccountId,
+        folder: FolderId,
+        messages: Vec<MessageId>,
+        backend: CountingBackend,
+        events: mpsc::UnboundedSender<SyncEvent>,
+    }
+
+    impl FolderFixture {
+        async fn given_folder(size: u32) -> Self {
+            let uids: Vec<_> = (1..=size).collect();
+            let (path, db, account, folder, messages) = seed_db_with_messages(&uids).await;
+            let (events, _) = mpsc::unbounded_channel();
+            let mut backend = CountingBackend::with_folder_state(FolderState {
+                uid_validity: 1,
+                uid_next: size + 1,
+                exists: size,
+                unseen: size,
+            });
+            backend.connect().await.unwrap();
+            Self {
+                path,
+                db,
+                account,
+                folder,
+                messages,
+                backend,
+                events,
+            }
+        }
+
+        async fn refresh(&mut self) -> Result<()> {
+            sync_folder(
+                &self.db,
+                &self.events,
+                &mut self.backend,
+                self.account,
+                self.folder,
+            )
+            .await
+        }
+
+        async fn given_failed_expunge_probe() -> Self {
+            let mut f = Self::given_folder(2).await;
+            f.refresh().await.unwrap();
+            f.backend.folder_state.exists -= 1;
+            f.backend.absent_uids.push(1);
+            f.backend.fail_next_probe = true;
+            assert!(f.refresh().await.is_err());
+            f
+        }
+
+        async fn then_uid_was_purged(&self, uid: u32) {
+            assert!(matches!(
+                MessageRepo::new(self.db.pool())
+                    .get_by_uid(self.folder, Uid(uid))
+                    .await,
+                Err(imt_store::StoreError::NotFound)
+            ));
+        }
+
+        async fn given_old_expunge_and_archive() -> Self {
+            let mut f = Self::given_folder(INITIAL_SYNC_UID_WINDOW + 2).await;
+            let accounts = AccountRepo::new(f.db.pool());
+            let mut account = accounts.get(f.account).await.unwrap();
+            account.keep_on_server = false;
+            accounts.upsert(&account).await.unwrap();
+            let body = MessageBody {
+                text_plain: Some("archived".into()),
+                text_html: None,
+                attachments: vec![],
+            };
+            MessageRepo::new(f.db.pool())
+                .set_body(f.messages[1], &body)
+                .await
+                .unwrap();
+            f.backend.absent_uids = vec![1, 2];
+            f.refresh().await.unwrap();
+            f
+        }
+
+        async fn history_page(&mut self) -> Result<()> {
+            let (folder, upper) = FolderRepo::new(self.db.pool())
+                .next_reconcile_batch(self.account)
+                .await?
+                .expect("history pending");
+            crate::reconcile::reconcile_history(
+                &self.db,
+                &mut self.backend,
+                self.account,
+                folder,
+                upper,
+                &self.events,
+            )
+            .await
+        }
+
+        async fn when_history_retries_after_restart(&mut self) {
+            self.backend.fail_next_probe = true;
+            assert!(self.history_page().await.is_err());
+            self.db = Arc::new(Db::open(&self.path).await.unwrap());
+            self.history_page().await.unwrap();
+        }
+
+        async fn then_only_archive_survives(&self) {
+            self.then_uid_was_purged(1).await;
+            let archive = MessageRepo::new(self.db.pool())
+                .get(self.messages[1])
+                .await
+                .unwrap();
+            assert_eq!(
+                archive.body.unwrap().text_plain.as_deref(),
+                Some("archived")
+            );
+            let pages = self.backend.probed_batches();
+            assert_eq!(
+                pages[0],
+                (3..=INITIAL_SYNC_UID_WINDOW + 2).rev().collect::<Vec<_>>()
+            );
+            assert_eq!(&pages[1..], &[vec![2, 1], vec![2, 1]]);
+            assert!(FolderRepo::new(self.db.pool())
+                .next_reconcile_batch(self.account)
+                .await
+                .unwrap()
+                .is_none());
+        }
+
+        async fn given_expunge_in_visited_history() -> Self {
+            let mut f = Self::given_folder(2 * INITIAL_SYNC_UID_WINDOW + 3).await;
+            f.refresh().await.unwrap();
+            f.history_page().await.unwrap();
+            f.backend.absent_uids.push(500);
+            f.backend.folder_state.exists -= 1;
+            f.refresh().await.unwrap();
+            f
+        }
+
+        async fn when_history_finishes_both_passes(&mut self) {
+            // Finish below UID 4, then revisit the two historical pages.
+            for _ in 0..3 {
+                self.history_page().await.unwrap();
+            }
+            assert!(FolderRepo::new(self.db.pool())
+                .next_reconcile_batch(self.account)
+                .await
+                .unwrap()
+                .is_none());
+        }
+
+        async fn when_refreshes_and_body_arrive_during_sync(&mut self) {
+            use crate::account_task::{run_pending_jobs, AccountTaskCtx};
+            use crate::jobs::{enqueue, job_channel, AccountJob, JobKind, JobQueue};
+
+            let (sender, jobs) = job_channel();
+            let mut ctx = AccountTaskCtx {
+                db: self.db.clone(),
+                tx: self.events.clone(),
+                cancel: Default::default(),
+                account: AccountRepo::new(self.db.pool())
+                    .get(self.account)
+                    .await
+                    .unwrap(),
+                jobs,
+            };
+            let mut pending = JobQueue::new();
+            let folder_id = self.folder;
+            let make_sync = || {
+                let (reply, rx) = oneshot::channel();
+                (
+                    AccountJob::SyncFolder {
+                        folder_id,
+                        reply: reply.into(),
+                    },
+                    rx,
+                )
+            };
+            let (job, first) = make_sync();
+            pending.push(JobKind::Background, job);
+            let (started, wait_for_start) = oneshot::channel();
+            let (resume, wait_for_resume) = oneshot::channel();
+            self.backend.select_gate = Some((started, wait_for_resume));
+            self.backend.fail_next_probe = true;
+            let message_id = self.messages[0];
+            let submit = async move {
+                wait_for_start.await.unwrap();
+                let mut waiters = vec![first];
+                for lane in [JobKind::Background, JobKind::User, JobKind::Background] {
+                    let (job, reply) = make_sync();
+                    enqueue(&sender, lane, job).unwrap();
+                    waiters.push(reply);
+                }
+                let (reply, body) = oneshot::channel();
+                enqueue(
+                    &sender,
+                    JobKind::User,
+                    AccountJob::FetchBody { message_id, reply },
+                )
+                .unwrap();
+                for waiter in &mut waiters {
+                    assert_eq!(
+                        waiter.try_recv().unwrap_err(),
+                        oneshot::error::TryRecvError::Empty
+                    );
+                }
+                resume.send(()).unwrap();
+                for waiter in waiters {
+                    assert!(waiter
+                        .await
+                        .unwrap()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("probe interrupted"));
+                }
+                assert_eq!(
+                    body.await.unwrap().unwrap().text_plain.as_deref(),
+                    Some("body-1")
+                );
+            };
+            tokio::join!(
+                run_pending_jobs(&mut ctx, &mut self.backend, &mut pending),
+                submit
+            );
+        }
+    }
+
+    impl Drop for FolderFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_recent_probe_retries_with_identical_server_state() {
+        // Given a changed mailbox whose first expunge probe failed.
+        let mut f = FolderFixture::given_failed_expunge_probe().await;
+        // When the next refresh sees the same server state.
+        f.refresh().await.unwrap();
+        // Then the retry removes the vanished message.
+        f.then_uid_was_purged(1).await;
+    }
+
+    #[tokio::test]
+    async fn history_retries_old_expunge_and_preserves_cached_archive() {
+        // Given two vanished UIDs outside the recent page, including a downloaded archive.
+        let mut f = FolderFixture::given_old_expunge_and_archive().await;
+        // When a history probe fails and resumes from the persistent cursor.
+        f.when_history_retries_after_restart().await;
+        // Then both attempts cover the same bounded page and only the archive survives.
+        f.then_only_archive_survives().await;
+    }
+
+    #[tokio::test]
+    async fn changes_during_history_revisit_already_checked_uids() {
+        // Given a server expunge in a previously visited historical page.
+        let mut f = FolderFixture::given_expunge_in_visited_history().await;
+        // When the worker finishes the current pass and the scheduled repeat.
+        f.when_history_finishes_both_passes().await;
+        // Then the message removed during the scan disappears locally.
+        f.then_uid_was_purged(500).await;
+    }
+
+    #[tokio::test]
+    async fn active_sync_shares_failure_and_fetch_body_runs_next() {
+        // Given a worker with one connected mailbox.
+        let mut f = FolderFixture::given_folder(1).await;
+        // When manual and periodic requests and FetchBody arrive during a failing sync.
+        f.when_refreshes_and_body_arrive_during_sync().await;
+        // Then a single sync services every waiter and FetchBody runs next.
+        assert_eq!(f.backend.operations, ["SyncFolder", "FetchBody"]);
     }
 }

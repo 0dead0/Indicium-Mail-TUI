@@ -748,14 +748,29 @@ impl MailBackend for ImapBackend {
             .await
             .map_err(|e| NetError::Protocol(e.to_string()))?;
 
-        // Keep UID sets short enough for typical IMAP command-line limits.
-        for chunk in uids.chunks(200) {
-            let set = UidRange::Set(chunk.to_vec()).to_imap_set();
-            if set.is_empty() {
-                continue;
+        // Compress contiguous UIDs into compact IMAP ranges (`start:end`) and
+        // batch tokens so each command stays well under IMAP line-length limits.
+        const MAX_UID_SET_BYTES: usize = 1024;
+        let runs = crate::backend::compress_uid_runs(uids);
+        let mut set = String::new();
+        let mut batches = Vec::new();
+        for (start, end) in runs {
+            let token = crate::backend::format_uid_run(start, end);
+            if !set.is_empty() && set.len() + 1 + token.len() > MAX_UID_SET_BYTES {
+                batches.push(std::mem::take(&mut set));
             }
+            if !set.is_empty() {
+                set.push(',');
+            }
+            set.push_str(&token);
+        }
+        if !set.is_empty() {
+            batches.push(set);
+        }
+
+        for batch in batches {
             let stream = session
-                .uid_fetch(set, "(UID)")
+                .uid_fetch(batch, "(UID)")
                 .await
                 .map_err(|e| NetError::Protocol(e.to_string()))?;
             let fetches: Vec<Fetch> = stream
