@@ -1,6 +1,5 @@
 //! Adapter that exposes the live `SyncEngine` + `Snapshot` as the TUI's `DataSource`.
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -23,7 +22,7 @@ fn folder_sort_key(role: FolderRole) -> u8 {
 use imt_store::{Db, DraftRepo};
 use imt_sync::SyncEngine;
 use imt_tui::DataSource;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::snapshot::Snapshot;
 
@@ -35,7 +34,6 @@ pub enum Command {
     DeleteAccount { id: AccountId },
     SaveDraft(Draft),
     Send(Draft),
-    FetchBody(MessageId),
     SetFlag { message_id: MessageId, flag: Flag, add: bool },
     SyncFolder { account: AccountId, folder: FolderId },
     SyncAccount { account: AccountId },
@@ -44,16 +42,95 @@ pub enum Command {
     EmptyTrash { folder: FolderId },
 }
 
+#[derive(Default)]
+struct BodyFetchState {
+    pending: Option<MessageId>,
+    in_flight: Option<MessageId>,
+    closed: bool,
+}
+
+/// Latest-wins queue for on-demand message body fetches.
+///
+/// Enqueuing a new `MessageId` supersedes any stale unstarted request so the
+/// currently selected message always loads next instead of waiting behind
+/// skipped messages in FIFO order.
+#[derive(Clone, Default)]
+pub struct BodyFetchQueue {
+    inner: Arc<Mutex<BodyFetchState>>,
+    notify: Arc<Notify>,
+}
+
+impl BodyFetchQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Schedule `id` as the next body to fetch, replacing any stale pending request.
+    pub fn enqueue(&self, id: MessageId) {
+        {
+            let mut state = self.inner.lock().unwrap();
+            if state.closed || state.in_flight == Some(id) || state.pending == Some(id) {
+                return;
+            }
+            state.pending = Some(id);
+        }
+        self.notify.notify_one();
+    }
+
+    /// Wait for and claim the next pending `MessageId`, or `None` once closed.
+    pub async fn next(&self) -> Option<MessageId> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut state = self.inner.lock().unwrap();
+                if let Some(id) = state.pending.take() {
+                    state.in_flight = Some(id);
+                    return Some(id);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Mark an in-flight body fetch as finished.
+    pub fn complete(&self, id: MessageId) {
+        let mut state = self.inner.lock().unwrap();
+        if state.in_flight == Some(id) {
+            state.in_flight = None;
+        }
+    }
+
+    /// Close the queue so waiting workers exit cleanly.
+    pub fn close(&self) {
+        {
+            let mut state = self.inner.lock().unwrap();
+            state.closed = true;
+            state.pending = None;
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Currently queued (unstarted) message id, if any.
+    #[cfg(test)]
+    pub fn pending(&self) -> Option<MessageId> {
+        self.inner.lock().unwrap().pending
+    }
+}
+
 /// Sync-trait adapter the TUI talks to. Network writes enqueue a `Command`;
-/// local SQLite pagination runs immediately on a spawned task so it never
-/// stalls behind queued IMAP `FetchBody` / `SyncFolder` jobs.
+/// body fetches go through a latest-wins `BodyFetchQueue`; local SQLite
+/// pagination runs immediately on a spawned task so it never stalls behind
+/// queued IMAP jobs.
 #[derive(Clone)]
 pub struct SyncDataSource {
     pub snapshot: Snapshot,
     pub db: Arc<Db>,
     pub rt: tokio::runtime::Handle,
     pub commands: mpsc::UnboundedSender<Command>,
-    pub in_flight_bodies: Arc<Mutex<HashSet<MessageId>>>,
+    pub body_fetch_queue: BodyFetchQueue,
 }
 
 impl SyncDataSource {
@@ -67,7 +144,7 @@ impl SyncDataSource {
             db,
             rt: tokio::runtime::Handle::current(),
             commands,
-            in_flight_bodies: Arc::new(Mutex::new(HashSet::new())),
+            body_fetch_queue: BodyFetchQueue::new(),
         }
     }
 
@@ -114,15 +191,14 @@ impl DataSource for SyncDataSource {
     }
 
     fn message_body(&self, message: MessageId) -> Option<MessageBody> {
-        let cached = self.snapshot.get_body(message);
-        if cached.is_some() {
-            return cached;
+        self.snapshot.get_body(message)
+    }
+
+    fn request_body(&self, message: MessageId) {
+        if self.snapshot.get_body(message).is_some() {
+            return;
         }
-        let mut inflight = self.in_flight_bodies.lock().unwrap();
-        if inflight.insert(message) {
-            let _ = self.commands.send(Command::FetchBody(message));
-        }
-        None
+        self.body_fetch_queue.enqueue(message);
     }
 
     fn thread(&self, message: MessageId) -> Vec<Message> {
@@ -366,13 +442,47 @@ impl DataSource for SyncDataSource {
     }
 }
 
+/// Run a latest-wins body-fetch loop against `queue`, invoking `fetch` for each
+/// claimed message id until the queue is closed.
+pub async fn run_body_fetch_loop<F, Fut>(queue: BodyFetchQueue, mut fetch: F)
+where
+    F: FnMut(MessageId) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    while let Some(mid) = queue.next().await {
+        fetch(mid).await;
+        queue.complete(mid);
+    }
+}
+
+/// Dedicated worker for on-demand body fetches using latest-wins scheduling.
+pub async fn body_fetch_worker(
+    engine: Arc<SyncEngine>,
+    snapshot: Snapshot,
+    queue: BodyFetchQueue,
+) {
+    run_body_fetch_loop(queue, |mid| {
+        let engine = engine.clone();
+        let snapshot = snapshot.clone();
+        async move {
+            if snapshot.get_body(mid).is_some() {
+                return;
+            }
+            match engine.fetch_body(mid).await {
+                Ok(body) => snapshot.put_body(mid, body),
+                Err(e) => snapshot.push_notification(format!("Fetch body failed: {}", e)),
+            }
+        }
+    })
+    .await;
+}
+
 /// Handle commands by dispatching to the `SyncEngine`. Runs until the
 /// command channel is closed.
 pub async fn command_worker(
     engine: Arc<SyncEngine>,
     db: Arc<Db>,
     snapshot: Snapshot,
-    in_flight_bodies: Arc<Mutex<HashSet<MessageId>>>,
     mut rx: mpsc::UnboundedReceiver<Command>,
 ) {
     while let Some(cmd) = rx.recv().await {
@@ -430,13 +540,6 @@ pub async fn command_worker(
                 } else {
                     snapshot.push_notification("Sent".to_string());
                 }
-            }
-            Command::FetchBody(mid) => {
-                match engine.fetch_body(mid).await {
-                    Ok(body) => snapshot.put_body(mid, body),
-                    Err(e) => snapshot.push_notification(format!("Fetch body failed: {}", e)),
-                }
-                in_flight_bodies.lock().unwrap().remove(&mid);
             }
             Command::SyncFolder { account, folder } => {
                 if let Err(e) = engine.sync_folder(account, folder).await {
@@ -700,6 +803,111 @@ mod e2e_pagination_tests {
         assert_eq!(app.messages.len(), 550);
         assert!(!snapshot.is_loading_more(folder_id));
         assert!(!snapshot.begin_load_more(folder_id));
+
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod body_fetch_queue_tests {
+    use super::*;
+    use tokio::sync::{oneshot, Notify};
+
+    fn given_body_fetch_queue() -> BodyFetchQueue {
+        BodyFetchQueue::new()
+    }
+
+    fn when_messages_are_enqueued(queue: &BodyFetchQueue, ids: &[MessageId]) {
+        for &id in ids {
+            queue.enqueue(id);
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_selected_message_is_fetched_next_and_supersedes_stale_requests() {
+        // Tests that when a body fetch is in flight and the user selects several
+        // other messages (A, B, C), stale requests (A, B) are replaced so the
+        // latest selected message (C) is fetched next instead of FIFO order.
+        let queue = given_body_fetch_queue();
+        let in_flight_id = MessageId::new();
+        let stale_a = MessageId::new();
+        let stale_b = MessageId::new();
+        let latest_c = MessageId::new();
+
+        let fetched = Arc::new(Mutex::new(Vec::new()));
+        let first_started = Arc::new(Notify::new());
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+        let worker_queue = queue.clone();
+        let worker_fetched = fetched.clone();
+        let worker_started = first_started.clone();
+        let worker_release = release_rx.clone();
+        let handle = tokio::spawn(async move {
+            run_body_fetch_loop(worker_queue, move |mid| {
+                let fetched = worker_fetched.clone();
+                let started = worker_started.clone();
+                let release = worker_release.clone();
+                async move {
+                    fetched.lock().unwrap().push(mid);
+                    if mid == in_flight_id {
+                        started.notify_one();
+                        if let Some(rx) = release.lock().await.take() {
+                            let _ = rx.await;
+                        }
+                    }
+                }
+            })
+            .await;
+        });
+
+        // Given: first fetch is actively in flight
+        when_messages_are_enqueued(&queue, &[in_flight_id]);
+        first_started.notified().await;
+
+        // When: user rapidly requests A, B, then settles on C while first fetch runs
+        when_messages_are_enqueued(&queue, &[stale_a, stale_b, latest_c]);
+        assert_eq!(queue.pending(), Some(latest_c));
+
+        // When: in-flight fetch finishes and queue drains
+        let _ = release_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        queue.close();
+        handle.await.unwrap();
+
+        // Then: latest selected message C is fetched next and stale A, B are skipped
+        assert_eq!(*fetched.lock().unwrap(), vec![in_flight_id, latest_c]);
+    }
+
+    #[tokio::test]
+    async fn request_body_skips_already_cached_message() {
+        // Tests that SyncDataSource::request_body does not enqueue a fetch when
+        // the message body is already present in the snapshot cache.
+        let path = std::env::temp_dir().join(format!(
+            "imt-body-cache-{}.sqlite3",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let db = Arc::new(Db::open(&path).await.unwrap());
+        let snapshot = Snapshot::new();
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let data = SyncDataSource::new(snapshot.clone(), db, cmd_tx);
+
+        // Given: a message whose body is already cached in Snapshot
+        let cached_id = MessageId::new();
+        snapshot.put_body(
+            cached_id,
+            MessageBody {
+                text_plain: Some("cached".into()),
+                text_html: None,
+                attachments: Vec::new(),
+            },
+        );
+
+        // When: request_body is called for the cached message
+        data.request_body(cached_id);
+
+        // Then: nothing is enqueued in the body fetch queue
+        assert_eq!(data.body_fetch_queue.pending(), None);
 
         let _ = std::fs::remove_file(&path);
     }

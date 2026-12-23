@@ -474,6 +474,8 @@ pub struct App {
     /// When set, open the selected folder once `ticks` reaches this value
     /// (sidebar navigation debounce).
     folder_open_after_tick: Option<u64>,
+    /// Pending debounced body fetch: `(message_id, fetch_after_tick)`.
+    pending_body_fetch: Option<(imt_core::MessageId, u64)>,
 }
 
 /// What a sidebar row points at, for mouse hit-testing.
@@ -532,6 +534,8 @@ const STATUS_TTL_TICKS: u64 = 48; // ~12 seconds at 250ms tick
 const READ_DELAY_TICKS: u64 = 12; // 3 seconds at 250ms tick
 /// Delay before opening the highlighted sidebar folder (~250ms at 250ms tick).
 const FOLDER_OPEN_DEBOUNCE_TICKS: u64 = 1;
+/// Delay before requesting an uncached message body during navigation (~250ms at 250ms tick).
+const BODY_FETCH_DEBOUNCE_TICKS: u64 = 1;
 
 /// Attachment viewer modal state.
 pub enum AttachmentViewMode {
@@ -780,6 +784,7 @@ impl App {
             thread_state: None,
             current_thread_count: 0,
             folder_open_after_tick: None,
+            pending_body_fetch: None,
         };
         app.refresh_messages();
         if app.accounts.is_empty() {
@@ -1011,6 +1016,72 @@ impl App {
         self.reader_scroll = 0;
         let cur = self.current_message().map(|m| m.id);
         self.current_thread_count = cur.map(|id| self.data.thread(id).len()).unwrap_or(0);
+        if self.current_body.is_some() {
+            self.pending_body_fetch = None;
+        } else if let Some(id) = cur {
+            self.schedule_body_fetch(id);
+        } else {
+            self.pending_body_fetch = None;
+        }
+    }
+
+    /// Schedule fetching an uncached message body after a short navigation dwell.
+    fn schedule_body_fetch(&mut self, id: imt_core::MessageId) {
+        self.pending_body_fetch = Some((id, self.ticks.saturating_add(BODY_FETCH_DEBOUNCE_TICKS)));
+    }
+
+    /// Immediately request the body for the currently selected message if uncached.
+    fn request_current_body_now(&mut self) {
+        if self.current_body.is_some() {
+            self.pending_body_fetch = None;
+            return;
+        }
+        if let Some(id) = self.current_message().map(|m| m.id) {
+            self.pending_body_fetch = None;
+            self.data.request_body(id);
+        }
+    }
+
+    /// Schedule a debounced body fetch for the selected message in Thread view if uncached.
+    fn schedule_thread_selected_body_fetch(&mut self) {
+        let selected_msg = self
+            .thread_state
+            .as_ref()
+            .and_then(|ts| ts.messages.get(ts.selected));
+        match selected_msg {
+            Some(m) if self.data.message_body(m.id).or_else(|| m.body.clone()).is_none() => {
+                let id = m.id;
+                self.schedule_body_fetch(id);
+            }
+            _ => {
+                self.pending_body_fetch = None;
+            }
+        }
+    }
+
+    /// Flush a pending debounced body fetch once its dwell tick is reached.
+    fn maybe_request_pending_body(&mut self) {
+        let Some((id, deadline)) = self.pending_body_fetch else {
+            return;
+        };
+        if self.ticks < deadline {
+            return;
+        }
+        self.pending_body_fetch = None;
+        let active_id = if self.mode == Mode::Thread {
+            self.thread_state
+                .as_ref()
+                .and_then(|ts| ts.messages.get(ts.selected))
+                .map(|m| m.id)
+        } else {
+            self.current_message().map(|m| m.id)
+        };
+        if active_id != Some(id) {
+            return;
+        }
+        if self.data.message_body(id).is_none() {
+            self.data.request_body(id);
+        }
     }
 
     /// Periodic tick (every 250ms). Pulls fresh state from the data source so
@@ -1103,9 +1174,11 @@ impl App {
             if let Some(m) = self.current_message() {
                 if let Some(body) = self.data.message_body(m.id).or_else(|| m.body.clone()) {
                     self.current_body = Some(body);
+                    self.pending_body_fetch = None;
                 }
             }
         }
+        self.maybe_request_pending_body();
     }
 
     /// Handle a raw key event.
@@ -1462,6 +1535,7 @@ impl App {
         let selected = messages.iter().position(|m| m.id == id).unwrap_or(0);
         self.thread_state = Some(ThreadState { messages, selected, scroll: 0 });
         self.mode = Mode::Thread;
+        self.schedule_thread_selected_body_fetch();
     }
 
     /// Handle a raw mouse event (drag panes in normal mode, move/resize the
@@ -1620,6 +1694,7 @@ impl App {
                 self.message_idx = i;
                 self.focus = Focus::Reader;
                 self.refresh_body();
+                self.request_current_body_now();
             }
         } else if Self::rect_contains(self.ui_reader, col, row) {
             self.focus = Focus::Reader;
@@ -2534,6 +2609,7 @@ impl App {
                     t.scroll = 0;
                 }
             }
+            self.schedule_thread_selected_body_fetch();
             return;
         }
         if self.mode == Mode::HtmlViewer {
@@ -2593,6 +2669,7 @@ impl App {
                     t.scroll = 0;
                 }
             }
+            self.schedule_thread_selected_body_fetch();
             return;
         }
         if self.mode == Mode::HtmlViewer {
@@ -2799,6 +2876,7 @@ impl App {
         if self.current_message().is_some() {
             self.focus = Focus::Reader;
             self.refresh_body();
+            self.request_current_body_now();
         }
     }
 
@@ -3734,5 +3812,82 @@ mod message_list_pagination_tests {
         assert_eq!(truncated, " INBOX (12 unread · 500/88094) ");
         assert_eq!(loading, " INBOX (12 unread · 500/88094 ⠋ loading...) ");
         assert_eq!(complete, " INBOX (12 unread) ");
+    }
+}
+
+#[cfg(test)]
+mod body_fetch_debounce_tests {
+    use super::*;
+    use crate::data::InMemoryDataSource;
+    use imt_core::MessageId;
+    use std::sync::Arc;
+
+    fn given_app_with_uncached_inbox() -> (InMemoryDataSource, App) {
+        let ds = InMemoryDataSource::sample();
+        ds.clear_bodies();
+        let mut app = App::new(Arc::new(ds.clone()));
+        app.focus = Focus::MessageList;
+        let _ = ds.take_body_requests();
+        (ds, app)
+    }
+
+    fn when_user_fast_scrolls_down(app: &mut App, steps: usize) {
+        for _ in 0..steps {
+            app.dispatch(KeyAction::Down);
+        }
+    }
+
+    fn when_body_fetch_debounce_elapses(app: &mut App) {
+        for _ in 0..=BODY_FETCH_DEBOUNCE_TICKS {
+            app.tick();
+        }
+    }
+
+    fn then_body_requests_equal(ds: &InMemoryDataSource, expected: &[MessageId]) {
+        assert_eq!(ds.take_body_requests(), expected);
+    }
+
+    #[test]
+    fn fast_scrolling_does_not_flood_body_requests_and_fetches_only_final_message() {
+        // Tests that rapid message-list navigation skips intermediate uncached
+        // messages and only requests the final selected message after dwell.
+        let (ds, mut app) = given_app_with_uncached_inbox();
+
+        when_user_fast_scrolls_down(&mut app, 6);
+        then_body_requests_equal(&ds, &[]);
+
+        when_body_fetch_debounce_elapses(&mut app);
+        let final_id = app.current_message().expect("selected message").id;
+        then_body_requests_equal(&ds, &[final_id]);
+    }
+
+    #[test]
+    fn explicit_open_requests_uncached_body_immediately() {
+        // Tests that pressing Enter to open an uncached message requests its
+        // body immediately without waiting for the navigation debounce.
+        let (ds, mut app) = given_app_with_uncached_inbox();
+
+        when_user_fast_scrolls_down(&mut app, 3);
+        app.dispatch(KeyAction::OpenMessage);
+
+        let selected_id = app.current_message().expect("selected message").id;
+        then_body_requests_equal(&ds, &[selected_id]);
+        assert!(app.pending_body_fetch.is_none());
+    }
+
+    #[test]
+    fn cached_message_displays_immediately_without_requesting_body_fetch() {
+        // Tests that selecting an already-cached message populates the reader
+        // immediately and never schedules a body fetch.
+        let ds = InMemoryDataSource::sample();
+        let mut app = App::new(Arc::new(ds.clone()));
+        app.focus = Focus::MessageList;
+        let _ = ds.take_body_requests();
+
+        when_user_fast_scrolls_down(&mut app, 2);
+        when_body_fetch_debounce_elapses(&mut app);
+
+        assert!(app.current_body.is_some());
+        then_body_requests_equal(&ds, &[]);
     }
 }

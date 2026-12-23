@@ -18,8 +18,10 @@ pub trait DataSource: Send + Sync {
     fn folders(&self, account: AccountId) -> Vec<Folder>;
     /// Messages in a folder (envelopes).
     fn messages(&self, folder: FolderId) -> Vec<Message>;
-    /// Full body for a message, fetched on demand.
+    /// Cached full body for a message, if already loaded. Does not trigger a network fetch.
     fn message_body(&self, message: MessageId) -> Option<MessageBody>;
+    /// Request an asynchronous fetch of the full body for `message` if not cached. Default: no-op.
+    fn request_body(&self, _message: MessageId) {}
     /// All messages in the same conversation as `message`, oldest-first.
     /// Default returns just the message itself (no threading).
     fn thread(&self, message: MessageId) -> Vec<Message> {
@@ -100,6 +102,8 @@ pub struct InMemoryDataSource {
     load_more_calls: Arc<Mutex<Vec<FolderId>>>,
     /// Folders currently marked as loading more messages. For tests.
     loading_more: Arc<Mutex<HashSet<FolderId>>>,
+    /// Recorded `request_body` calls (newest last). For tests.
+    body_requests: Arc<Mutex<Vec<MessageId>>>,
 }
 
 impl InMemoryDataSource {
@@ -110,6 +114,7 @@ impl InMemoryDataSource {
             refreshes: Arc::new(Mutex::new(Vec::new())),
             load_more_calls: Arc::new(Mutex::new(Vec::new())),
             loading_more: Arc::new(Mutex::new(HashSet::new())),
+            body_requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -149,6 +154,23 @@ impl InMemoryDataSource {
     /// Drain recorded `load_more_messages` invocations (test helper).
     pub fn take_load_more_calls(&self) -> Vec<FolderId> {
         std::mem::take(&mut *self.load_more_calls.lock().unwrap())
+    }
+
+    /// Drain recorded `request_body` invocations (test helper).
+    pub fn take_body_requests(&self) -> Vec<MessageId> {
+        std::mem::take(&mut *self.body_requests.lock().unwrap())
+    }
+
+    /// Remove all cached bodies (both from the body cache and message envelopes)
+    /// to simulate uncached messages in tests.
+    pub fn clear_bodies(&self) {
+        let mut store = self.inner.lock().unwrap();
+        store.bodies.clear();
+        for msgs in store.messages.values_mut() {
+            for m in msgs.iter_mut() {
+                m.body = None;
+            }
+        }
     }
 
     /// Mark a folder as loading more messages (test helper).
@@ -250,6 +272,10 @@ impl DataSource for InMemoryDataSource {
     fn message_body(&self, message: MessageId) -> Option<MessageBody> {
         let store = self.inner.lock().unwrap();
         store.bodies.get(&message).cloned()
+    }
+
+    fn request_body(&self, message: MessageId) {
+        self.body_requests.lock().unwrap().push(message);
     }
 
     fn thread(&self, message: MessageId) -> Vec<Message> {
