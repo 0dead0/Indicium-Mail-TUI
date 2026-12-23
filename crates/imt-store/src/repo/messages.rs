@@ -215,6 +215,24 @@ impl<'a> MessageRepo<'a> {
         rows.iter().map(row_to_message).collect()
     }
 
+    /// Count total and unread messages stored locally for a folder without loading rows.
+    pub async fn count_by_folder(&self, folder_id: FolderId) -> Result<(u32, u32)> {
+        let folder_bytes = uuid_bytes(&folder_id.0);
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS total, \
+             COALESCE(SUM(CASE WHEN NOT EXISTS ( \
+                 SELECT 1 FROM json_each(flags_json) WHERE value = 'Seen' AND type = 'text' \
+             ) THEN 1 ELSE 0 END), 0) AS unread \
+             FROM messages WHERE folder_id = ?1",
+        )
+        .bind(&folder_bytes)
+        .fetch_one(self.0)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        let unread: i64 = row.try_get("unread")?;
+        Ok((total as u32, unread as u32))
+    }
+
     /// Replace the flag set for a message.
     pub async fn update_flags(&self, id: MessageId, flags: &[Flag]) -> Result<()> {
         let id_bytes = uuid_bytes(&id.0);
@@ -491,6 +509,36 @@ mod has_attachments_tests {
         let mut pairs: Vec<(u32, bool)> = states.into_iter().map(|s| (s.uid, s.has_body)).collect();
         pairs.sort_by_key(|(u, _)| *u);
         assert_eq!(pairs, vec![(50, true), (18197, false)]);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn count_by_folder_counts_total_and_unread_ignoring_custom_flags() {
+        // Given: a folder with 1 seen message, 1 unread message, and 1 unread message with Custom("Seen")
+        let path = tmp_db_path();
+        let db = Db::open(&path).await.unwrap();
+        let acc = account();
+        let fld = folder(acc.id);
+        AccountRepo::new(db.pool()).upsert(&acc).await.unwrap();
+        FolderRepo::new(db.pool()).upsert(&fld).await.unwrap();
+        let mrepo = MessageRepo::new(db.pool());
+
+        let mut seen = envelope(acc.id, fld.id, 1, false);
+        seen.flags = vec![Flag::Seen];
+        let mut unread = envelope(acc.id, fld.id, 2, false);
+        unread.flags.clear();
+        let mut custom_seen = envelope(acc.id, fld.id, 3, false);
+        custom_seen.flags = vec![Flag::Custom("Seen".into())];
+        mrepo.upsert_envelope(&seen).await.unwrap();
+        mrepo.upsert_envelope(&unread).await.unwrap();
+        mrepo.upsert_envelope(&custom_seen).await.unwrap();
+
+        // When: counting total and unread messages via SQL
+        let (total, unread_count) = mrepo.count_by_folder(fld.id).await.unwrap();
+
+        // Then: total is 3 and unread is 2 (Custom("Seen") is not Flag::Seen)
+        assert_eq!((total, unread_count), (3, 2));
 
         let _ = std::fs::remove_file(&path);
     }

@@ -26,6 +26,21 @@ pub enum FolderRole {
     Other,
 }
 
+impl FolderRole {
+    /// Sidebar display sort priority (Inbox first, then custom folders, then special-use).
+    pub fn sort_key(self) -> u8 {
+        match self {
+            FolderRole::Inbox => 0,
+            FolderRole::Other => 1,
+            FolderRole::Archive => 2,
+            FolderRole::Sent => 3,
+            FolderRole::Junk => 4,
+            FolderRole::Trash => 5,
+            FolderRole::Drafts => 6,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Folder {
     pub id: FolderId,

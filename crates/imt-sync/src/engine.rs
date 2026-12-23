@@ -125,18 +125,30 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Validate folder ownership and selectability, returning the account's job sender
+    /// or `None` when the folder is non-selectable.
+    async fn prepare_folder_sync(
+        &self,
+        account: AccountId,
+        folder_id: FolderId,
+    ) -> Result<Option<JobSender>> {
+        let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
+        ensure_folder_owned_by(folder.account_id, account)?;
+        if !imt_net::is_selectable_mailbox(&folder.path, false) {
+            return Ok(None);
+        }
+        Ok(Some(self.job_tx(account).await?))
+    }
+
     /// Trigger an explicit one-shot sync for `(account, folder)`.
     pub async fn sync_folder(
         &self,
         account: AccountId,
         folder_id: FolderId,
     ) -> Result<SyncFolderOutcome> {
-        let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
-        ensure_folder_owned_by(folder.account_id, account)?;
-        if !imt_net::is_selectable_mailbox(&folder.path, false) {
+        let Some(jobs) = self.prepare_folder_sync(account, folder_id).await? else {
             return Ok(SyncFolderOutcome::SkippedNonSelectable);
-        }
-        let jobs = self.job_tx(account).await?;
+        };
         jobs::submit(&jobs, JobKind::User, |reply| AccountJob::SyncFolder {
             folder_id,
             reply,
@@ -151,12 +163,9 @@ impl SyncEngine {
         account: AccountId,
         folder_id: FolderId,
     ) -> Result<()> {
-        let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
-        ensure_folder_owned_by(folder.account_id, account)?;
-        if !imt_net::is_selectable_mailbox(&folder.path, false) {
+        let Some(jobs) = self.prepare_folder_sync(account, folder_id).await? else {
             return Ok(());
-        }
-        let jobs = self.job_tx(account).await?;
+        };
         jobs::submit(&jobs, JobKind::Background, |reply| AccountJob::SyncFolder {
             folder_id,
             reply,
@@ -170,12 +179,9 @@ impl SyncEngine {
         account: AccountId,
         folder_id: FolderId,
     ) -> Result<(SyncFolderOutcome, Option<tokio::sync::oneshot::Receiver<Result<()>>>)> {
-        let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
-        ensure_folder_owned_by(folder.account_id, account)?;
-        if !imt_net::is_selectable_mailbox(&folder.path, false) {
+        let Some(jobs) = self.prepare_folder_sync(account, folder_id).await? else {
             return Ok((SyncFolderOutcome::SkippedNonSelectable, None));
-        }
-        let jobs = self.job_tx(account).await?;
+        };
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         jobs::enqueue(
             &jobs,
@@ -195,14 +201,11 @@ impl SyncEngine {
         account: AccountId,
         folder_id: FolderId,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<()>>> {
-        let folder = FolderRepo::new(self.db.pool()).get(folder_id).await?;
-        ensure_folder_owned_by(folder.account_id, account)?;
-        if !imt_net::is_selectable_mailbox(&folder.path, false) {
+        let Some(jobs) = self.prepare_folder_sync(account, folder_id).await? else {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = tx.send(Ok(()));
             return Ok(rx);
-        }
-        let jobs = self.job_tx(account).await?;
+        };
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         jobs::enqueue(
             &jobs,

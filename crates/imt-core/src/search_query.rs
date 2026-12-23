@@ -134,6 +134,28 @@ pub fn matches_search_text(haystack: &str, text: &str) -> bool {
     })
 }
 
+/// Whether a message matches a parsed search query (date bounds + subject/from/snippet text).
+pub fn matches_message(msg: &crate::Message, parsed: &ParsedSearchQuery) -> bool {
+    if !matches_date_bounds(msg.internal_date, parsed.after, parsed.before) {
+        return false;
+    }
+    if parsed.text.is_empty() {
+        return true;
+    }
+    let hay = format!(
+        "{} {} {}",
+        msg.headers.subject,
+        msg.headers
+            .from
+            .iter()
+            .map(|a| a.format())
+            .collect::<Vec<_>>()
+            .join(" "),
+        msg.snippet
+    );
+    matches_search_text(&hay, &parsed.text)
+}
+
 /// True when parse left no text and no date bounds (e.g. empty input or only ignored bad tokens).
 pub fn is_empty_search(parsed: &ParsedSearchQuery) -> bool {
     parsed.text.is_empty() && parsed.after.is_none() && parsed.before.is_none()

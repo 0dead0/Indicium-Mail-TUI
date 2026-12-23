@@ -22,14 +22,6 @@ pub trait DataSource: Send + Sync {
     fn message_body(&self, message: MessageId) -> Option<MessageBody>;
     /// Request an asynchronous fetch of the full body for `message` if not cached. Default: no-op.
     fn request_body(&self, _message: MessageId) {}
-    /// Return a cached body only (no IMAP / network fetch). Default: `message_body`.
-    fn cached_message_body(&self, message: MessageId) -> Option<MessageBody> {
-        self.message_body(message)
-    }
-    /// Request a body download when missing. Default: delegate to `request_body`.
-    fn request_message_body(&self, message: MessageId) {
-        self.request_body(message);
-    }
     /// True while a body fetch for `message` is already in flight (skip redundant retries).
     fn is_body_fetch_in_flight(&self, _message: MessageId) -> bool {
         false
@@ -151,8 +143,9 @@ impl InMemoryDataSource {
         std::mem::take(&mut *self.body_requests.lock().unwrap())
     }
 
-    /// Drop every cached / embedded body so tests can observe fetch requests.
-    pub fn strip_bodies_for_tests(&self) {
+    /// Remove all cached bodies (both from the body cache and message envelopes)
+    /// to simulate uncached messages in tests.
+    pub fn clear_bodies(&self) {
         let mut store = self.inner.lock().unwrap();
         store.bodies.clear();
         for msgs in store.messages.values_mut() {
@@ -194,12 +187,6 @@ impl InMemoryDataSource {
     /// Drain recorded `load_more_messages` invocations (test helper).
     pub fn take_load_more_calls(&self) -> Vec<FolderId> {
         std::mem::take(&mut *self.load_more_calls.lock().unwrap())
-    }
-
-    /// Remove all cached bodies (both from the body cache and message envelopes)
-    /// to simulate uncached messages in tests.
-    pub fn clear_bodies(&self) {
-        self.strip_bodies_for_tests();
     }
 
     /// Mark a folder as loading more messages (test helper).
@@ -349,7 +336,7 @@ impl DataSource for InMemoryDataSource {
     fn folders(&self, account: AccountId) -> Vec<Folder> {
         let store = self.inner.lock().unwrap();
         let mut folders = store.folders.get(&account).cloned().unwrap_or_default();
-        folders.sort_by_key(|f| (folder_sort_key(f.role), f.name.to_lowercase()));
+        folders.sort_by_key(|f| (f.role.sort_key(), f.name.to_lowercase()));
         folders
     }
 
@@ -361,20 +348,12 @@ impl DataSource for InMemoryDataSource {
     }
 
     fn message_body(&self, message: MessageId) -> Option<MessageBody> {
-        self.cached_message_body(message)
-    }
-
-    fn cached_message_body(&self, message: MessageId) -> Option<MessageBody> {
         let store = self.inner.lock().unwrap();
         store.bodies.get(&message).cloned()
     }
 
     fn request_body(&self, message: MessageId) {
         self.body_requests.lock().unwrap().push(message);
-    }
-
-    fn request_message_body(&self, message: MessageId) {
-        self.request_body(message);
     }
 
     fn thread(&self, message: MessageId) -> Vec<Message> {
@@ -534,16 +513,7 @@ impl DataSource for InMemoryDataSource {
         let mut out = Vec::new();
         for msgs in store.messages.values() {
             for m in msgs {
-                if !imt_core::matches_date_bounds(m.internal_date, parsed.after, parsed.before) {
-                    continue;
-                }
-                let hay = format!(
-                    "{} {} {}",
-                    m.headers.subject,
-                    m.headers.from.iter().map(|a| a.format()).collect::<Vec<_>>().join(" "),
-                    m.snippet,
-                );
-                if imt_core::matches_search_text(&hay, &parsed.text) {
+                if imt_core::matches_message(m, &parsed) {
                     out.push(m.id);
                 }
             }
@@ -561,18 +531,6 @@ impl DataSource for InMemoryDataSource {
 
     fn is_loading_more(&self, folder: FolderId) -> bool {
         self.loading_more.lock().unwrap().contains(&folder)
-    }
-}
-
-fn folder_sort_key(role: FolderRole) -> u8 {
-    match role {
-        FolderRole::Inbox => 0,
-        FolderRole::Other => 1,
-        FolderRole::Archive => 2,
-        FolderRole::Sent => 3,
-        FolderRole::Junk => 4,
-        FolderRole::Trash => 5,
-        FolderRole::Drafts => 6,
     }
 }
 

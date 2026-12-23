@@ -9,28 +9,25 @@ use tokio::sync::{mpsc, Notify};
 use tracing::{debug, error, info, warn};
 
 use imt_core::{
-    Account, AccountId, Address, Flag, Folder, FolderId, FolderRole, Message, MessageHeaders,
-    MessageId, SyncEvent, Uid,
+    Account, AccountId, Address, Flag, Folder, FolderId, FolderRole, MessageHeaders, MessageId,
+    SyncEvent,
 };
-use imt_net::backend::{EnvelopeFetch, FolderInfo, IdleEvent, MailBackend};
+use imt_net::backend::{FolderInfo, IdleEvent, MailBackend};
 use imt_net::ImapBackend;
 use imt_store::{Db, FolderRepo, MessageRepo};
 
 use crate::backfill::{
     may_backfill_in_phase, pick_backfill_folder, seed_backfill_cursor_if_needed, SyncPhase,
 };
-use crate::imap_ops;
 use crate::error::SyncError;
+use crate::imap_ops;
 use crate::jobs::{
     drain_jobs, fail_pending, may_run_background, AccountJob, JobQueue, JobReceiver,
 };
-use std::time::Instant;
 use crate::password::{ensure_fresh_tokens, imap_provider_for};
-use crate::reconcile::reconcile_vanished_uids;
-use crate::snippet::make_snippet;
-use crate::uid_window::{backfill_chunk, envelope_sync_range, INITIAL_SYNC_UID_WINDOW};
+use crate::uid_window::{backfill_chunk, INITIAL_SYNC_UID_WINDOW};
+use std::time::Instant;
 
-const SNIPPET_MAX: usize = 256;
 const BACKOFF_INITIAL_SECS: u64 = 5;
 const BACKOFF_MAX_SECS: u64 = 300;
 /// Quiet IDLE time before attempting one historical backfill chunk.
@@ -73,29 +70,6 @@ fn primary_folder_for_sync(folders: &[Folder]) -> Option<&Folder> {
 /// Whether this stored folder may be SELECT/envelope-synced.
 fn should_envelope_sync(folder: &Folder) -> bool {
     imt_net::is_selectable_mailbox(&folder.path, false)
-}
-
-/// Convert an envelope fetch into a fresh `Message` (new MessageId).
-fn to_message(account_id: AccountId, folder_id: FolderId, env: EnvelopeFetch) -> Message {
-    let snippet = if env.snippet.is_empty() {
-        make_snippet(&env.headers.subject, SNIPPET_MAX)
-    } else {
-        make_snippet(&env.snippet, SNIPPET_MAX)
-    };
-    Message {
-        id: MessageId::new(),
-        account_id,
-        folder_id,
-        thread_id: None,
-        uid: Uid(env.uid),
-        headers: env.headers,
-        flags: env.flags,
-        size: env.size,
-        body: None,
-        has_attachments: env.has_attachments,
-        snippet,
-        internal_date: env.internal_date,
-    }
 }
 
 /// Configuration for a spawned account worker.
@@ -414,184 +388,9 @@ async fn sync_one_folder<B: MailBackend>(
     if !should_envelope_sync(folder) {
         return Ok(());
     }
-
-    let _ = ctx.tx.send(SyncEvent::SyncStarted {
-        account_id: ctx.account.id,
-        folder_id: Some(folder.id),
-    });
-
-    let folder_repo = FolderRepo::new(ctx.db.pool());
-    let stored = folder_repo
-        .get(folder.id)
+    imap_ops::sync_folder(&ctx.db, &ctx.tx, backend, ctx.account.id, folder.id)
         .await
-        .ok();
-    let last_uid_next = stored.as_ref().map(|f| f.uid_next).unwrap_or(0);
-
-    let state = backend
-        .select_folder(&folder.path)
-        .await
-        .map_err(|e| SyncErrorReason::Other(format!("select {}: {}", folder.path, e)))?;
-
-    let needs_full_resync = stored
-        .as_ref()
-        .map(|s| s.uid_validity != 0 && s.uid_validity != state.uid_validity)
-        .unwrap_or(false);
-
-    // One-time attachment flag pass: uses the same recent-UID window as first
-    // sync (not a full-history fetch). See `envelope_sync_range`.
-    let need_attachment_scan = !folder_repo
-        .attachments_scanned(folder.id)
-        .await
-        .unwrap_or(false);
-
-    let Some(range) = envelope_sync_range(
-        last_uid_next,
-        state.uid_next,
-        needs_full_resync,
-        need_attachment_scan,
-        INITIAL_SYNC_UID_WINDOW,
-    ) else {
-        // Empty folder or already caught up: still persist SELECT state so
-        // first-pass empty mailboxes leave `uid_next == 0` (stale).
-        let updated = Folder {
-            uid_validity: state.uid_validity,
-            uid_next: state.uid_next,
-            message_count: state.exists,
-            unread_count: state.unseen,
-            ..folder.clone()
-        };
-        folder_repo
-            .upsert(&updated)
-            .await
-            .map_err(|e| SyncErrorReason::Other(format!("update folder counts: {}", e)))?;
-        if need_attachment_scan {
-            let _ = folder_repo.mark_attachments_scanned(folder.id).await;
-        }
-        let msg_repo = MessageRepo::new(ctx.db.pool());
-        let _ = seed_backfill_cursor_if_needed(
-            &folder_repo,
-            &msg_repo,
-            folder.id,
-            last_uid_next,
-            state.uid_next,
-            needs_full_resync,
-            INITIAL_SYNC_UID_WINDOW,
-        )
-        .await;
-        let _ = reconcile_vanished_uids(
-            backend,
-            &msg_repo,
-            folder.id,
-            &folder.path,
-            ctx.account.keep_on_server,
-            &ctx.tx,
-        )
-        .await;
-        let _ = ctx.tx.send(SyncEvent::FolderCountsChanged {
-            folder_id: folder.id,
-            total: state.exists,
-            unread: state.unseen,
-        });
-        let _ = ctx.tx.send(SyncEvent::SyncFinished {
-            account_id: ctx.account.id,
-            folder_id: Some(folder.id),
-        });
-        return Ok(());
-    };
-
-    let range_dbg = format!("{:?}", range);
-    info!(
-        target: "imt-sync::account_task",
-        folder = %folder.path,
-        range = %range_dbg,
-        last_uid_next = last_uid_next,
-        server_uid_next = state.uid_next,
-        server_exists = state.exists,
-        "fetching envelopes"
-    );
-    let envelopes = backend
-        .fetch_envelopes(&folder.path, range)
-        .await
-        .map_err(|e| SyncErrorReason::Other(format!("fetch envelopes: {}", e)))?;
-    info!(
-        target: "imt-sync::account_task",
-        folder = %folder.path,
-        count = envelopes.len(),
-        "envelopes fetched"
-    );
-
-    let msg_repo = MessageRepo::new(ctx.db.pool());
-    for env in envelopes {
-        let existing = msg_repo
-            .get_by_uid(folder.id, Uid(env.uid))
-            .await
-            .ok();
-        let message = match existing {
-            Some(mut m) => {
-                m.flags = env.flags.clone();
-                m.headers = env.headers.clone();
-                m.size = env.size;
-                m.internal_date = env.internal_date;
-                m.has_attachments = m.has_attachments || env.has_attachments;
-                m
-            }
-            None => to_message(ctx.account.id, folder.id, env),
-        };
-        let new_id = message.id;
-        msg_repo
-            .upsert_envelope(&message)
-            .await
-            .map_err(|e| SyncErrorReason::Other(format!("upsert message: {}", e)))?;
-        let _ = ctx.tx.send(SyncEvent::MessageAdded {
-            folder_id: folder.id,
-            message_id: new_id,
-            notify: true,
-        });
-    }
-
-    let updated = Folder {
-        uid_validity: state.uid_validity,
-        uid_next: state.uid_next,
-        message_count: state.exists,
-        unread_count: state.unseen,
-        ..folder.clone()
-    };
-    folder_repo
-        .upsert(&updated)
-        .await
-        .map_err(|e| SyncErrorReason::Other(format!("update folder counts: {}", e)))?;
-    if need_attachment_scan {
-        let _ = folder_repo.mark_attachments_scanned(folder.id).await;
-    }
-    let _ = seed_backfill_cursor_if_needed(
-        &folder_repo,
-        &msg_repo,
-        folder.id,
-        last_uid_next,
-        state.uid_next,
-        needs_full_resync,
-        INITIAL_SYNC_UID_WINDOW,
-    )
-    .await;
-    let _ = reconcile_vanished_uids(
-        backend,
-        &msg_repo,
-        folder.id,
-        &folder.path,
-        ctx.account.keep_on_server,
-        &ctx.tx,
-    )
-    .await;
-    let _ = ctx.tx.send(SyncEvent::FolderCountsChanged {
-        folder_id: folder.id,
-        total: state.exists,
-        unread: state.unseen,
-    });
-    let _ = ctx.tx.send(SyncEvent::SyncFinished {
-        account_id: ctx.account.id,
-        folder_id: Some(folder.id),
-    });
-    Ok(())
+        .map_err(|e| SyncErrorReason::Other(e.to_string()))
 }
 
 /// One historical backfill chunk while IDLE is quiet (does not move `uid_next`).
@@ -667,30 +466,9 @@ async fn run_one_backfill_chunk<B: MailBackend>(
         .await
         .map_err(|e| SyncErrorReason::Other(format!("backfill fetch: {}", e)))?;
 
-    for env in envelopes {
-        let existing = msg_repo.get_by_uid(target.id, Uid(env.uid)).await.ok();
-        let message = match existing {
-            Some(mut m) => {
-                m.flags = env.flags.clone();
-                m.headers = env.headers.clone();
-                m.size = env.size;
-                m.internal_date = env.internal_date;
-                m.has_attachments = m.has_attachments || env.has_attachments;
-                m
-            }
-            None => to_message(ctx.account.id, target.id, env),
-        };
-        let new_id = message.id;
-        msg_repo
-            .upsert_envelope(&message)
-            .await
-            .map_err(|e| SyncErrorReason::Other(format!("backfill upsert: {}", e)))?;
-        let _ = ctx.tx.send(SyncEvent::MessageAdded {
-            folder_id: target.id,
-            message_id: new_id,
-            notify: false,
-        });
-    }
+    imap_ops::upsert_fetched_envelopes(&msg_repo, &ctx.tx, ctx.account.id, target.id, envelopes, false)
+        .await
+        .map_err(|e| SyncErrorReason::Other(format!("backfill upsert: {}", e)))?;
 
     folder_repo
         .set_backfill_low(target.id, chunk.new_backfill_low)

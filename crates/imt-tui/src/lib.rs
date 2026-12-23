@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod app;
 pub mod attachments;
+mod body_fetch;
 pub mod data;
 pub mod keymap;
 pub mod menu;

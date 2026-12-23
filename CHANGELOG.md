@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Folder LIST prunes leftover DB rows** (e.g. bare `[Gmail]`) that are no longer listed or are non-selectable, so they leave the sidebar.
 
 ### Fixed
+- **Status bar showing `idle` during active body fetches and queued commands.** The status bar now reflects pending/in-flight body fetches (`fetching body` / `fetching (N)`) and queued backend commands (`sending`, `moving`, `saving draft`, etc.) instead of displaying `idle` while work is running.
 - **Kept `/` filter could not be cleared with Esc** after Enter (only while still in search mode). Esc from the list clears; status shows the active filter; `/` prefills the query to refine. Landing on an account header reloads the account-wide list immediately (not only on the next tick).
 - **Mouse open of an account-wide list hit** now switches the sidebar to that message’s folder (same as Enter). Empty filtered lists show `(no matches)` instead of `(no messages)`.
 - **Message list date column uses INTERNALDATE** so the visible day matches `after:`/`before:` (and MCP), not header `Date:`.

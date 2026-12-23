@@ -11,16 +11,143 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use imt_core::{
-    AccountId, Flag, FolderId, Message, MessageBody, MessageId, SyncEvent, Uid,
+    AccountId, Flag, Folder, FolderId, Message, MessageBody, MessageId, SyncEvent, Uid,
 };
-use imt_net::backend::MailBackend;
+use imt_net::backend::{EnvelopeFetch, FolderState, MailBackend};
 use imt_store::{AccountRepo, Db, FolderRepo, MessageRepo};
 
 use crate::backfill::seed_backfill_cursor_if_needed;
 use crate::error::{Result, SyncError};
 use crate::purge::apply_uid_purge;
 use crate::reconcile::reconcile_vanished_uids;
+use crate::snippet::make_snippet;
 use crate::uid_window::{envelope_sync_range, INITIAL_SYNC_UID_WINDOW};
+
+const SNIPPET_MAX: usize = 256;
+
+/// Upsert fetched envelopes (merging flags/headers into existing rows) and emit `MessageAdded`.
+pub(crate) async fn upsert_fetched_envelopes(
+    msg_repo: &MessageRepo<'_>,
+    tx: &mpsc::UnboundedSender<SyncEvent>,
+    account_id: AccountId,
+    folder_id: FolderId,
+    envelopes: Vec<EnvelopeFetch>,
+    notify: bool,
+) -> Result<()> {
+    for env in envelopes {
+        let existing = msg_repo.get_by_uid(folder_id, Uid(env.uid)).await.ok();
+        let message = match existing {
+            Some(mut m) => {
+                m.flags = env.flags.clone();
+                m.headers = env.headers.clone();
+                m.size = env.size;
+                m.internal_date = env.internal_date;
+                m.has_attachments = m.has_attachments || env.has_attachments;
+                m
+            }
+            None => {
+                let snippet = if env.snippet.is_empty() {
+                    make_snippet(&env.headers.subject, SNIPPET_MAX)
+                } else {
+                    make_snippet(&env.snippet, SNIPPET_MAX)
+                };
+                Message {
+                    id: MessageId::new(),
+                    account_id,
+                    folder_id,
+                    thread_id: None,
+                    uid: Uid(env.uid),
+                    snippet,
+                    headers: env.headers,
+                    flags: env.flags,
+                    size: env.size,
+                    body: None,
+                    has_attachments: env.has_attachments,
+                    internal_date: env.internal_date,
+                }
+            }
+        };
+        let id = message.id;
+        msg_repo.upsert_envelope(&message).await?;
+        let _ = tx.send(SyncEvent::MessageAdded {
+            folder_id,
+            message_id: id,
+            notify,
+        });
+    }
+    Ok(())
+}
+
+struct FolderSyncFinalization<'a> {
+    account: AccountId,
+    folder: Folder,
+    state: &'a FolderState,
+    last_uid_next: u32,
+    needs_full_resync: bool,
+    need_attachment_scan: bool,
+    keep_on_server: bool,
+}
+
+async fn finalize_folder_sync<B: MailBackend>(
+    db: &Db,
+    tx: &mpsc::UnboundedSender<SyncEvent>,
+    backend: &mut B,
+    params: FolderSyncFinalization<'_>,
+) -> Result<()> {
+    let FolderSyncFinalization {
+        account,
+        folder,
+        state,
+        last_uid_next,
+        needs_full_resync,
+        need_attachment_scan,
+        keep_on_server,
+    } = params;
+    let folder_id = folder.id;
+    let folder_path = folder.path.clone();
+    let folder_repo = FolderRepo::new(db.pool());
+    let msg_repo = MessageRepo::new(db.pool());
+    let updated = Folder {
+        uid_validity: state.uid_validity,
+        uid_next: state.uid_next,
+        message_count: state.exists,
+        unread_count: state.unseen,
+        ..folder
+    };
+    folder_repo.upsert(&updated).await?;
+    if need_attachment_scan {
+        let _ = folder_repo.mark_attachments_scanned(folder_id).await;
+    }
+    let _ = seed_backfill_cursor_if_needed(
+        &folder_repo,
+        &msg_repo,
+        folder_id,
+        last_uid_next,
+        state.uid_next,
+        needs_full_resync,
+        INITIAL_SYNC_UID_WINDOW,
+    )
+    .await;
+    let _ = reconcile_vanished_uids(
+        backend,
+        &msg_repo,
+        folder_id,
+        &folder_path,
+        keep_on_server,
+        tx,
+    )
+    .await;
+    let _ = tx.send(SyncEvent::FolderCountsChanged {
+        folder_id,
+        total: state.exists,
+        unread: state.unseen,
+    });
+    let _ = tx.send(SyncEvent::SyncFinished {
+        account_id: account,
+        folder_id: Some(folder_id),
+    });
+    Ok(())
+}
 
 /// Fetch a message body on the shared session, persist it, optionally delete on server.
 pub async fn fetch_body<B: MailBackend>(
@@ -179,143 +306,36 @@ pub async fn sync_folder<B: MailBackend>(
     let last_uid_next = folder.uid_next;
     let needs_full_resync =
         folder.uid_validity != 0 && folder.uid_validity != state.uid_validity;
-    let Some(range) = envelope_sync_range(
+    let folder_path = folder.path.clone();
+    let mut envelopes_count = 0usize;
+    if let Some(range) = envelope_sync_range(
         last_uid_next,
         state.uid_next,
         needs_full_resync,
         need_attachment_scan,
         INITIAL_SYNC_UID_WINDOW,
-    ) else {
-        let folder_repo = FolderRepo::new(db.pool());
-        let folder_path = folder.path.clone();
-        let updated = imt_core::Folder {
-            uid_validity: state.uid_validity,
-            uid_next: state.uid_next,
-            message_count: state.exists,
-            unread_count: state.unseen,
-            ..folder
-        };
-        folder_repo.upsert(&updated).await?;
-        if need_attachment_scan {
-            let _ = folder_repo.mark_attachments_scanned(folder_id).await;
-        }
+    ) {
+        let envelopes = backend.fetch_envelopes(&folder_path, range).await?;
+        envelopes_count = envelopes.len();
         let msg_repo = MessageRepo::new(db.pool());
-        let _ = seed_backfill_cursor_if_needed(
-            &folder_repo,
-            &msg_repo,
-            folder_id,
-            last_uid_next,
-            state.uid_next,
-            needs_full_resync,
-            INITIAL_SYNC_UID_WINDOW,
-        )
-        .await;
-        let _ = reconcile_vanished_uids(
-            backend,
-            &msg_repo,
-            folder_id,
-            &folder_path,
-            acc.keep_on_server,
-            tx,
-        )
-        .await;
-        let _ = tx.send(SyncEvent::FolderCountsChanged {
-            folder_id,
-            total: state.exists,
-            unread: state.unseen,
-        });
-        let _ = tx.send(SyncEvent::SyncFinished {
-            account_id: account,
-            folder_id: Some(folder_id),
-        });
-        info!(
-            target: "imt-sync::imap_ops",
-            folder = %folder_path,
-            total_ms = started.elapsed().as_millis() as u64,
-            "sync_folder done (no envelope range)"
-        );
-        return Ok(());
-    };
-
-    let envelopes = backend.fetch_envelopes(&folder.path, range).await?;
-    let envelopes_count = envelopes.len();
-    let msg_repo = MessageRepo::new(db.pool());
-    for env in envelopes {
-        let existing = msg_repo.get_by_uid(folder_id, Uid(env.uid)).await.ok();
-        let message = match existing {
-            Some(mut m) => {
-                m.flags = env.flags.clone();
-                m.headers = env.headers.clone();
-                m.size = env.size;
-                m.internal_date = env.internal_date;
-                m.has_attachments = m.has_attachments || env.has_attachments;
-                m
-            }
-            None => Message {
-                id: MessageId::new(),
-                account_id: account,
-                folder_id,
-                thread_id: None,
-                uid: Uid(env.uid),
-                snippet: crate::snippet::make_snippet(&env.headers.subject, 256),
-                headers: env.headers,
-                flags: env.flags,
-                size: env.size,
-                body: None,
-                has_attachments: env.has_attachments,
-                internal_date: env.internal_date,
-            },
-        };
-        let id = message.id;
-        msg_repo.upsert_envelope(&message).await?;
-        let _ = tx.send(SyncEvent::MessageAdded {
-            folder_id,
-            message_id: id,
-            notify: true,
-        });
+        upsert_fetched_envelopes(&msg_repo, tx, account, folder_id, envelopes, true).await?;
     }
 
-    let folder_repo = FolderRepo::new(db.pool());
-    let folder_path = folder.path.clone();
-    let updated = imt_core::Folder {
-        uid_validity: state.uid_validity,
-        uid_next: state.uid_next,
-        message_count: state.exists,
-        unread_count: state.unseen,
-        ..folder
-    };
-    folder_repo.upsert(&updated).await?;
-    if need_attachment_scan {
-        let _ = folder_repo.mark_attachments_scanned(folder_id).await;
-    }
-    let _ = seed_backfill_cursor_if_needed(
-        &folder_repo,
-        &msg_repo,
-        folder_id,
-        last_uid_next,
-        state.uid_next,
-        needs_full_resync,
-        INITIAL_SYNC_UID_WINDOW,
-    )
-    .await;
-    let _ = reconcile_vanished_uids(
-        backend,
-        &msg_repo,
-        folder_id,
-        &folder_path,
-        acc.keep_on_server,
+    finalize_folder_sync(
+        db,
         tx,
+        backend,
+        FolderSyncFinalization {
+            account,
+            folder,
+            state: &state,
+            last_uid_next,
+            needs_full_resync,
+            need_attachment_scan,
+            keep_on_server: acc.keep_on_server,
+        },
     )
-    .await;
-    let _ = tx.send(SyncEvent::FolderCountsChanged {
-        folder_id,
-        total: state.exists,
-        unread: state.unseen,
-    });
-    let _ = tx.send(SyncEvent::SyncFinished {
-        account_id: account,
-        folder_id: Some(folder_id),
-    });
+    .await?;
     info!(
         target: "imt-sync::imap_ops",
         folder = %folder_path,
@@ -468,10 +488,7 @@ pub async fn append<B: MailBackend>(
 
 /// Count total and unread messages currently stored locally for a folder.
 async fn count_folder(repo: &MessageRepo<'_>, folder_id: FolderId) -> Result<(u32, u32)> {
-    let msgs = repo.list_by_folder(folder_id, 10_000, 0).await?;
-    let total = msgs.len() as u32;
-    let unread = msgs.iter().filter(|m| !m.flags.contains(&Flag::Seen)).count() as u32;
-    Ok((total, unread))
+    Ok(repo.count_by_folder(folder_id).await?)
 }
 
 /// Dispatch one `AccountJob` on the shared session.
@@ -548,6 +565,7 @@ mod tests {
     struct CountingBackend {
         connects: AtomicU32,
         connected: bool,
+        fail_uid: Option<u32>,
     }
 
     impl CountingBackend {
@@ -555,6 +573,14 @@ mod tests {
             Self {
                 connects: AtomicU32::new(0),
                 connected: false,
+                fail_uid: None,
+            }
+        }
+
+        fn with_missing_uid(uid: u32) -> Self {
+            Self {
+                fail_uid: Some(uid),
+                ..Self::new()
             }
         }
 
@@ -592,16 +618,27 @@ mod tests {
         ) -> NetResult<Vec<EnvelopeFetch>> {
             Ok(vec![])
         }
-        async fn fetch_body(&mut self, _folder: &str, _uid: u32) -> NetResult<MessageBody> {
+        async fn fetch_body(&mut self, _folder: &str, uid: u32) -> NetResult<MessageBody> {
             assert!(self.connected, "fetch_body without session");
-            Ok(MessageBody::default())
+            if self.fail_uid == Some(uid) {
+                return Err(NetError::UidNotFound(uid));
+            }
+            Ok(MessageBody {
+                text_plain: Some(format!("body-{uid}")),
+                text_html: None,
+                attachments: Vec::new(),
+            })
         }
         async fn existing_uids(
             &mut self,
             _folder: &str,
-            _uids: &[u32],
+            uids: &[u32],
         ) -> NetResult<HashSet<u32>> {
-            Ok(HashSet::new())
+            Ok(uids
+                .iter()
+                .copied()
+                .filter(|&u| self.fail_uid != Some(u))
+                .collect())
         }
         async fn set_flags(
             &mut self,
@@ -640,50 +677,183 @@ mod tests {
         }
     }
 
+    async fn seed_db_with_messages(
+        uids: &[u32],
+    ) -> (std::path::PathBuf, Arc<Db>, AccountId, FolderId, Vec<MessageId>) {
+        use chrono::Utc;
+        use imt_core::{
+            Account, Address, AuthMethod, FolderRole, ImapConfig, MessageHeaders, SmtpConfig, Tls,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "imt-imap-ops-{}.sqlite3",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let db = Arc::new(Db::open(&path).await.unwrap());
+        let auth = AuthMethod::Password {
+            username: "me@example.com".into(),
+        };
+        let acc = Account {
+            id: AccountId::new(),
+            display_name: "Me".into(),
+            address: Address::named("Me", "me@example.com"),
+            imap: ImapConfig {
+                host: "imap".into(),
+                port: 993,
+                tls: Tls::Implicit,
+                auth: auth.clone(),
+            },
+            smtp: SmtpConfig {
+                host: "smtp".into(),
+                port: 465,
+                tls: Tls::Implicit,
+                auth,
+            },
+            order: 0,
+            keep_on_server: true,
+        };
+        AccountRepo::new(db.pool()).upsert(&acc).await.unwrap();
+        let folder = Folder {
+            id: FolderId::new(),
+            account_id: acc.id,
+            path: "INBOX".into(),
+            name: "INBOX".into(),
+            role: FolderRole::Inbox,
+            uid_validity: 1,
+            uid_next: 100,
+            message_count: uids.len() as u32,
+            unread_count: uids.len() as u32,
+        };
+        FolderRepo::new(db.pool()).upsert(&folder).await.unwrap();
+        let mut ids = Vec::new();
+        let repo = MessageRepo::new(db.pool());
+        for &uid in uids {
+            let msg = Message {
+                id: MessageId::new(),
+                account_id: acc.id,
+                folder_id: folder.id,
+                thread_id: None,
+                uid: Uid(uid),
+                headers: MessageHeaders {
+                    rfc_message_id: Some(format!("<{uid}@example.com>")),
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    from: vec![Address::new("sender@example.com")],
+                    to: vec![Address::new("me@example.com")],
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    reply_to: Vec::new(),
+                    subject: format!("msg {uid}"),
+                    date: Utc::now(),
+                },
+                flags: Vec::new(),
+                size: 10,
+                body: None,
+                has_attachments: false,
+                snippet: format!("snip {uid}"),
+                internal_date: Utc::now(),
+            };
+            ids.push(msg.id);
+            repo.upsert_envelope(&msg).await.unwrap();
+        }
+        (path, db, acc.id, folder.id, ids)
+    }
+
     #[tokio::test]
     async fn account_never_exceeds_one_session() {
-        // Given: one connected session owned by the account worker
+        // Given: one connected session and a seeded DB with a message in INBOX
+        let (path, db, acc_id, folder_id, msg_ids) = seed_db_with_messages(&[1]).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
         let mut backend = CountingBackend::new();
         backend.connect().await.unwrap();
-        assert_eq!(backend.connect_count(), 1);
 
-        // When: body fetch, folder sync and flag change run on that shared session
-        // (MailBackend ops used by execute_job — never connect() again)
-        let _ = backend
-            .fetch_body("INBOX", 1)
-            .await
-            .expect("body on shared session");
-        let _ = backend.select_folder("INBOX").await.expect("select");
-        let _ = backend
-            .set_flags("INBOX", 1, &[Flag::Flagged], &[])
-            .await
-            .expect("flag");
+        // When: FetchBody, SyncFolder, and SetFlag jobs run via execute_job on that session
+        let (r1, rx1) = tokio::sync::oneshot::channel();
+        execute_job(
+            &db,
+            &tx,
+            &mut backend,
+            acc_id,
+            crate::jobs::AccountJob::FetchBody {
+                message_id: msg_ids[0],
+                reply: r1,
+            },
+        )
+        .await;
+        let (r2, rx2) = tokio::sync::oneshot::channel();
+        execute_job(
+            &db,
+            &tx,
+            &mut backend,
+            acc_id,
+            crate::jobs::AccountJob::SyncFolder {
+                folder_id,
+                reply: r2,
+            },
+        )
+        .await;
+        let (r3, rx3) = tokio::sync::oneshot::channel();
+        execute_job(
+            &db,
+            &tx,
+            &mut backend,
+            acc_id,
+            crate::jobs::AccountJob::SetFlag {
+                message_id: msg_ids[0],
+                flag: Flag::Flagged,
+                add: true,
+                reply: r3,
+            },
+        )
+        .await;
 
-        // Then: at most one IMAP session for that account was ever open
+        // Then: all three jobs succeed on the single shared session (connect_count == 1)
+        assert_eq!(rx1.await.unwrap().unwrap().text_plain.as_deref(), Some("body-1"));
+        assert!(rx2.await.unwrap().is_ok());
+        assert!(rx3.await.unwrap().is_ok());
         assert_eq!(backend.connect_count(), 1);
         assert!(backend.connected);
-        assert_eq!(
-            backend.connect_count(),
-            1,
-            "imap_ops must not open additional sessions"
-        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
     async fn failed_job_does_not_break_session() {
-        // Given: a body fetch that fails, then a valid one on the same session
-        let mut backend = CountingBackend::new();
+        // Given: a connected session where UID 99 is missing on the server and UID 1 exists
+        let (path, db, acc_id, _folder_id, msg_ids) = seed_db_with_messages(&[99, 1]).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut backend = CountingBackend::with_missing_uid(99);
         backend.connect().await.unwrap();
 
-        let err = NetError::UidNotFound(99);
-        assert!(matches!(err, NetError::UidNotFound(_)));
+        // When: FetchBody for missing UID 99 fails, followed by FetchBody for UID 1
+        let (r1, rx1) = tokio::sync::oneshot::channel();
+        execute_job(
+            &db,
+            &tx,
+            &mut backend,
+            acc_id,
+            crate::jobs::AccountJob::FetchBody {
+                message_id: msg_ids[0],
+                reply: r1,
+            },
+        )
+        .await;
+        let (r2, rx2) = tokio::sync::oneshot::channel();
+        execute_job(
+            &db,
+            &tx,
+            &mut backend,
+            acc_id,
+            crate::jobs::AccountJob::FetchBody {
+                message_id: msg_ids[1],
+                reply: r2,
+            },
+        )
+        .await;
 
-        // When: a second body fetch for a valid message follows
-        let body = backend.fetch_body("INBOX", 1).await;
-
-        // Then: the session still works (one connect)
-        assert!(body.is_ok());
+        // Then: first job errors cleanly and the second succeeds on the same session
+        assert!(rx1.await.unwrap().is_err());
+        assert_eq!(rx2.await.unwrap().unwrap().text_plain.as_deref(), Some("body-1"));
         assert_eq!(backend.connect_count(), 1);
         assert!(backend.connected);
+        let _ = std::fs::remove_file(&path);
     }
 }

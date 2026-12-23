@@ -25,5 +25,6 @@ pub use event::SyncEvent;
 pub use error::{CoreError, Result};
 pub use id::Uid;
 pub use search_query::{
-    is_empty_search, matches_date_bounds, matches_search_text, parse_search_query, ParsedSearchQuery,
+    is_empty_search, matches_date_bounds, matches_message, matches_search_text,
+    parse_search_query, ParsedSearchQuery,
 };

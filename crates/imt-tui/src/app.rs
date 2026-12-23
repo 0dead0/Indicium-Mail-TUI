@@ -477,14 +477,8 @@ pub struct App {
     /// When set, open the selected folder once `ticks` reaches this value
     /// (sidebar navigation debounce).
     folder_open_after_tick: Option<u64>,
-    /// When set, request IMAP body once `ticks` reaches this value (selection debounce).
-    body_fetch_after_tick: Option<u64>,
-    /// Message id pending a debounced body fetch.
-    body_fetch_pending: Option<imt_core::MessageId>,
-    /// Last message id we actually requested (for retry-after-failure).
-    body_fetch_awaiting: Option<imt_core::MessageId>,
-    /// How many times we have requested `body_fetch_awaiting` this selection.
-    body_fetch_retries: u32,
+    /// Debounced / retry-capped scheduler for on-demand IMAP body fetches.
+    body_fetch: crate::body_fetch::BodyFetchScheduler,
 }
 
 /// What a sidebar row points at, for mouse hit-testing.
@@ -544,12 +538,6 @@ const STATUS_TTL_TICKS: u64 = 48; // ~12 seconds at 250ms tick
 const READ_DELAY_TICKS: u64 = 12; // 3 seconds at 250ms tick
 /// Delay before opening the highlighted sidebar folder (~250ms at 250ms tick).
 const FOLDER_OPEN_DEBOUNCE_TICKS: u64 = 1;
-/// Delay before requesting IMAP body for the selected message (~250ms at 250ms tick).
-const BODY_FETCH_DEBOUNCE_TICKS: u64 = 1;
-/// Backoff before retrying a body fetch that cleared without a cached body (~2s).
-const BODY_FETCH_RETRY_TICKS: u64 = 8;
-/// Cap automatic retries per selection so permanent failures do not toast forever.
-const BODY_FETCH_MAX_RETRIES: u32 = 3;
 
 /// Attachment viewer modal state.
 pub enum AttachmentViewMode {
@@ -814,10 +802,7 @@ impl App {
             thread_state: None,
             current_thread_count: 0,
             folder_open_after_tick: None,
-            body_fetch_after_tick: None,
-            body_fetch_pending: None,
-            body_fetch_awaiting: None,
-            body_fetch_retries: 0,
+            body_fetch: crate::body_fetch::BodyFetchScheduler::default(),
         };
         app.refresh_messages();
         if app.accounts.is_empty() {
@@ -1097,24 +1082,7 @@ impl App {
             self.messages = self
                 .all_messages
                 .iter()
-                .filter(|m| {
-                    if !imt_core::matches_date_bounds(m.internal_date, parsed.after, parsed.before)
-                    {
-                        return false;
-                    }
-                    let hay = format!(
-                        "{} {} {}",
-                        m.headers.subject,
-                        m.headers
-                            .from
-                            .iter()
-                            .map(|a| a.format())
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        m.snippet
-                    );
-                    imt_core::matches_search_text(&hay, &parsed.text)
-                })
+                .filter(|m| imt_core::matches_message(m, &parsed))
                 .cloned()
                 .collect();
             self.search_results = self.messages.iter().map(|m| m.id).collect();
@@ -1161,7 +1129,7 @@ impl App {
         let msg = self.current_message().cloned();
         self.current_body = msg.as_ref().and_then(|m| {
             self.data
-                .cached_message_body(m.id)
+                .message_body(m.id)
                 .or_else(|| m.body.clone())
         });
         self.reader_scroll = 0;
@@ -1173,21 +1141,13 @@ impl App {
     /// Immediately request the body for the currently selected message if uncached.
     fn request_current_body_now(&mut self) {
         if self.current_body.is_some() {
-            self.body_fetch_pending = None;
-            self.body_fetch_after_tick = None;
+            self.body_fetch.clear_pending();
             return;
         }
         if let Some(id) = self.current_message().map(|m| m.id) {
-            self.body_fetch_pending = None;
-            self.body_fetch_after_tick = None;
-            self.data.request_message_body(id);
+            self.body_fetch.request_now(id);
+            self.data.request_body(id);
             self.sync_backend_status();
-            if self.body_fetch_awaiting == Some(id) {
-                self.body_fetch_retries = self.body_fetch_retries.saturating_add(1);
-            } else {
-                self.body_fetch_awaiting = Some(id);
-                self.body_fetch_retries = 1;
-            }
         }
     }
 
@@ -1195,24 +1155,7 @@ impl App {
     /// and that selection has no cache.
     fn reschedule_body_fetch(&mut self) {
         let want = self.body_fetch_target();
-        match want {
-            Some(id) if self.body_fetch_pending != Some(id) => {
-                if self.body_fetch_awaiting != Some(id) {
-                    self.body_fetch_awaiting = None;
-                    self.body_fetch_retries = 0;
-                }
-                self.body_fetch_pending = Some(id);
-                self.body_fetch_after_tick =
-                    Some(self.ticks.saturating_add(BODY_FETCH_DEBOUNCE_TICKS));
-            }
-            Some(_) => {}
-            None => {
-                self.body_fetch_pending = None;
-                self.body_fetch_after_tick = None;
-                self.body_fetch_awaiting = None;
-                self.body_fetch_retries = 0;
-            }
-        }
+        self.body_fetch.schedule(want, self.ticks);
     }
 
     /// Message id that should get an IMAP body fetch, if any.
@@ -1222,7 +1165,7 @@ impl App {
             let m = ts.messages.get(ts.selected)?;
             let cached = self
                 .data
-                .cached_message_body(m.id)
+                .message_body(m.id)
                 .or_else(|| m.body.clone());
             return if cached.is_none() { Some(m.id) } else { None };
         }
@@ -1235,50 +1178,18 @@ impl App {
 
     /// Fire a pending body fetch once the debounce pause has elapsed.
     fn maybe_request_pending_body(&mut self) {
-        let Some(deadline) = self.body_fetch_after_tick else {
-            return;
-        };
-        if self.ticks < deadline {
-            return;
-        }
-        self.body_fetch_after_tick = None;
-        let Some(id) = self.body_fetch_pending.take() else {
-            return;
-        };
-        if self.body_fetch_target() != Some(id) {
-            return;
-        }
-        self.data.request_message_body(id);
-        self.sync_backend_status();
-        if self.body_fetch_awaiting == Some(id) {
-            self.body_fetch_retries = self.body_fetch_retries.saturating_add(1);
-        } else {
-            self.body_fetch_awaiting = Some(id);
-            self.body_fetch_retries = 1;
+        let target = self.body_fetch_target();
+        if let Some(id) = self.body_fetch.take_due(target, self.ticks) {
+            self.data.request_body(id);
+            self.sync_backend_status();
         }
     }
 
     /// After a fetch cleared without a body, schedule another attempt (capped).
     fn maybe_rearm_body_fetch(&mut self) {
-        if self.body_fetch_after_tick.is_some() {
-            return;
-        }
-        let Some(id) = self.body_fetch_target() else {
-            self.body_fetch_awaiting = None;
-            self.body_fetch_retries = 0;
-            return;
-        };
-        if self.body_fetch_awaiting != Some(id) {
-            return;
-        }
-        if self.data.is_body_fetch_in_flight(id) {
-            return;
-        }
-        if self.body_fetch_retries >= BODY_FETCH_MAX_RETRIES {
-            return;
-        }
-        self.body_fetch_pending = Some(id);
-        self.body_fetch_after_tick = Some(self.ticks.saturating_add(BODY_FETCH_RETRY_TICKS));
+        let target = self.body_fetch_target();
+        let in_flight = target.is_some_and(|id| self.data.is_body_fetch_in_flight(id));
+        self.body_fetch.rearm_if_needed(target, in_flight, self.ticks);
     }
 
     /// Periodic tick (every 250ms). Pulls fresh state from the data source so
@@ -1372,14 +1283,11 @@ impl App {
             if let Some(m) = self.current_message() {
                 if let Some(body) = self
                     .data
-                    .cached_message_body(m.id)
+                    .message_body(m.id)
                     .or_else(|| m.body.clone())
                 {
                     self.current_body = Some(body);
-                    self.body_fetch_pending = None;
-                    self.body_fetch_after_tick = None;
-                    self.body_fetch_awaiting = None;
-                    self.body_fetch_retries = 0;
+                    self.body_fetch.clear();
                 }
             }
         }
@@ -2564,7 +2472,7 @@ impl App {
                     .get(ts.selected)
                     .and_then(|m| {
                         self.data
-                            .cached_message_body(m.id)
+                            .message_body(m.id)
                             .or_else(|| m.body.clone())
                     })
             });
@@ -3132,11 +3040,15 @@ impl App {
     /// When the cursor reaches the last loaded message and the folder has more
     /// messages than currently loaded, ask the data source for the next page.
     fn maybe_load_more_messages(&self) {
-        if self.messages.is_empty() || self.message_idx + 1 < self.messages.len() {
+        if self.sidebar_on_account
+            || self.message_filter_active()
+            || self.messages.is_empty()
+            || self.message_idx + 1 < self.messages.len()
+        {
             return;
         }
         if let Some(folder) = self.current_folder() {
-            if (folder.message_count as usize) > self.messages.len() {
+            if (folder.message_count as usize) > self.all_messages.len() {
                 self.data.load_more_messages(folder.id);
             }
         }
@@ -3945,13 +3857,14 @@ mod auto_refresh_current_folder_tests {
 #[cfg(test)]
 mod body_fetch_hygiene_tests {
     use super::*;
+    use crate::body_fetch::{BODY_FETCH_DEBOUNCE_TICKS, BODY_FETCH_RETRY_TICKS};
     use crate::data::InMemoryDataSource;
     use crate::keymap::{Focus, KeyAction};
     use std::sync::Arc;
 
     fn bodyless_app() -> (App, InMemoryDataSource) {
         let ds = InMemoryDataSource::sample();
-        ds.strip_bodies_for_tests();
+        ds.clear_bodies();
         let a = App::new(Arc::new(ds.clone()));
         (a, ds)
     }
@@ -4122,6 +4035,43 @@ mod body_fetch_hygiene_tests {
 
         // Then: body fetch is requested for the same message
         assert_eq!(ds.take_body_requests(), vec![selected]);
+    }
+
+    #[test]
+    fn explicit_open_requests_uncached_body_immediately() {
+        // Given: message list with uncached bodies after scrolling
+        let (mut a, ds) = bodyless_app();
+        a.focus = Focus::MessageList;
+        let _ = ds.take_body_requests();
+        for _ in 0..3 {
+            a.dispatch(KeyAction::Down);
+        }
+
+        // When: user presses Enter to open the selected message
+        a.dispatch(KeyAction::OpenMessage);
+
+        // Then: body fetch is requested immediately without waiting for debounce
+        let selected_id = a.current_message().expect("selected message").id;
+        assert_eq!(ds.take_body_requests(), vec![selected_id]);
+        assert!(!a.body_fetch.has_pending());
+    }
+
+    #[test]
+    fn cached_message_displays_immediately_without_requesting_body_fetch() {
+        // Given: sample inbox whose bodies are already cached
+        let ds = InMemoryDataSource::sample();
+        let mut a = App::new(Arc::new(ds.clone()));
+        a.focus = Focus::MessageList;
+        let _ = ds.take_body_requests();
+
+        // When: user scrolls and debounce elapses
+        a.dispatch(KeyAction::Down);
+        a.dispatch(KeyAction::Down);
+        await_body_fetch_debounce(&mut a);
+
+        // Then: reader has the cached body and no fetch was requested
+        assert!(a.current_body.is_some());
+        assert!(ds.take_body_requests().is_empty());
     }
 }
 
@@ -4391,82 +4341,29 @@ mod message_list_pagination_tests {
         assert_eq!(loading, " INBOX (12 unread · 500/88094 ⠋ loading...) ");
         assert_eq!(complete, " INBOX (12 unread) ");
     }
-}
-
-#[cfg(test)]
-mod body_fetch_debounce_tests {
-    use super::*;
-    use crate::data::InMemoryDataSource;
-    use imt_core::MessageId;
-    use std::sync::Arc;
-
-    fn given_app_with_uncached_inbox() -> (InMemoryDataSource, App) {
-        let ds = InMemoryDataSource::sample();
-        ds.clear_bodies();
-        let mut app = App::new(Arc::new(ds.clone()));
-        app.focus = Focus::MessageList;
-        let _ = ds.take_body_requests();
-        (ds, app)
-    }
-
-    fn when_user_fast_scrolls_down(app: &mut App, steps: usize) {
-        for _ in 0..steps {
-            app.dispatch(KeyAction::Down);
-        }
-    }
-
-    fn when_body_fetch_debounce_elapses(app: &mut App) {
-        for _ in 0..=BODY_FETCH_DEBOUNCE_TICKS {
-            app.tick();
-        }
-    }
-
-    fn then_body_requests_equal(ds: &InMemoryDataSource, expected: &[MessageId]) {
-        assert_eq!(ds.take_body_requests(), expected);
-    }
 
     #[test]
-    fn fast_scrolling_does_not_flood_body_requests_and_fetches_only_final_message() {
-        // Tests that rapid message-list navigation skips intermediate uncached
-        // messages and only requests the final selected message after dwell.
-        let (ds, mut app) = given_app_with_uncached_inbox();
+    fn filtered_and_account_wide_views_do_not_trigger_load_more() {
+        // Given: a folder with more messages on disk than loaded
+        let (ds, mut a, _folder_id) = app_with_truncated_inbox();
+        let needle = a.messages[0].headers.subject.clone();
 
-        when_user_fast_scrolls_down(&mut app, 6);
-        then_body_requests_equal(&ds, &[]);
+        // When: a search filter is active and user jumps to bottom of filtered hits
+        a.search_input = tui_input::Input::from(needle);
+        a.apply_message_filter();
+        a.dispatch(KeyAction::Bottom);
 
-        when_body_fetch_debounce_elapses(&mut app);
-        let final_id = app.current_message().expect("selected message").id;
-        then_body_requests_equal(&ds, &[final_id]);
-    }
+        // Then: no load_more_messages call is issued for the filtered view
+        assert!(ds.take_load_more_calls().is_empty());
 
-    #[test]
-    fn explicit_open_requests_uncached_body_immediately() {
-        // Tests that pressing Enter to open an uncached message requests its
-        // body immediately without waiting for the navigation debounce.
-        let (ds, mut app) = given_app_with_uncached_inbox();
+        // When: filter is cleared and user selects the account header (account-wide corpus)
+        a.clear_message_filter();
+        a.sidebar_on_account = true;
+        a.refresh_messages();
+        a.dispatch(KeyAction::Bottom);
 
-        when_user_fast_scrolls_down(&mut app, 3);
-        app.dispatch(KeyAction::OpenMessage);
-
-        let selected_id = app.current_message().expect("selected message").id;
-        then_body_requests_equal(&ds, &[selected_id]);
-        assert!(app.body_fetch_pending.is_none());
-    }
-
-    #[test]
-    fn cached_message_displays_immediately_without_requesting_body_fetch() {
-        // Tests that selecting an already-cached message populates the reader
-        // immediately and never schedules a body fetch.
-        let ds = InMemoryDataSource::sample();
-        let mut app = App::new(Arc::new(ds.clone()));
-        app.focus = Focus::MessageList;
-        let _ = ds.take_body_requests();
-
-        when_user_fast_scrolls_down(&mut app, 2);
-        when_body_fetch_debounce_elapses(&mut app);
-
-        assert!(app.current_body.is_some());
-        then_body_requests_equal(&ds, &[]);
+        // Then: no load_more_messages call is issued for an account-wide view
+        assert!(ds.take_load_more_calls().is_empty());
     }
 }
 
@@ -5129,15 +5026,12 @@ mod status_tests {
                 .collect()
         }
         fn message_body(&self, message: MessageId) -> Option<MessageBody> {
-            self.cached_message_body(message)
-        }
-        fn cached_message_body(&self, message: MessageId) -> Option<MessageBody> {
             if self.state.lock().unwrap().uncached.contains(&message) {
                 return None;
             }
             self.inner.message_body(message)
         }
-        fn request_message_body(&self, message: MessageId) {
+        fn request_body(&self, message: MessageId) {
             let mut st = self.state.lock().unwrap();
             if st.uncached.contains(&message) {
                 st.in_flight_bodies.insert(message);

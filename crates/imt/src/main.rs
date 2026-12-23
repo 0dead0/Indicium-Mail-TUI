@@ -13,12 +13,17 @@ use tokio::sync::mpsc;
 use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 use imt_mcp;
 
+mod body_fetch;
 mod cli;
 mod config;
 mod datasource;
 mod snapshot;
+mod status;
+#[cfg(test)]
+mod test_fixtures;
 
-use datasource::{body_fetch_worker, command_worker, SyncDataSource};
+use body_fetch::body_fetch_worker;
+use datasource::{command_worker, SyncDataSource};
 use snapshot::Snapshot;
 
 #[derive(Parser, Debug)]
