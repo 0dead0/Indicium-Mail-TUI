@@ -1,36 +1,68 @@
 //! Reconcile local message rows against UIDs still present on the server.
 
-use imt_core::{FolderId, SyncEvent, Uid};
+use imt_core::{AccountId, FolderId, SyncEvent, Uid};
 use imt_net::backend::MailBackend;
-use imt_store::MessageRepo;
+use imt_store::{AccountRepo, Db, FolderRepo, MessageRepo};
 use tokio::sync::mpsc;
 
 use crate::error::Result;
 use crate::purge::apply_uid_purge;
+use crate::uid_window::INITIAL_SYNC_UID_WINDOW;
 
-/// Drop local envelopes whose UIDs are gone on the server (with keep-on-server archive exception).
-///
-/// Emits `MessageRemoved` for each purged UID. Caller should refresh folder counts afterward.
-pub async fn reconcile_vanished_uids<B: MailBackend>(
+/// Probe one page and return the inclusive upper bound for the next older page.
+pub(crate) async fn reconcile_page<B: MailBackend>(
     backend: &mut B,
     msg_repo: &MessageRepo<'_>,
     folder_id: FolderId,
     folder_path: &str,
     keep_on_server: bool,
+    upper: u32,
     tx: &mpsc::UnboundedSender<SyncEvent>,
-) -> Result<Vec<u32>> {
-    let local = msg_repo.list_uid_states(folder_id).await?;
-    if local.is_empty() {
-        return Ok(Vec::new());
-    }
+) -> Result<Option<u32>> {
+    let local = msg_repo
+        .uid_state_page(folder_id, upper, INITIAL_SYNC_UID_WINDOW)
+        .await?;
+    let Some(oldest) = local.last() else {
+        return Ok(None);
+    };
+    let next =
+        (local.len() == INITIAL_SYNC_UID_WINDOW as usize && oldest.uid > 1).then(|| oldest.uid - 1);
     let probe: Vec<u32> = local.iter().map(|s| s.uid).collect();
-    let server_uids = backend.existing_uids(folder_path, &probe).await?;
-    let purged = apply_uid_purge(msg_repo, folder_id, &local, &server_uids, keep_on_server).await?;
-    for uid in &purged {
+    let server = backend.existing_uids(folder_path, &probe).await?;
+    for uid in apply_uid_purge(msg_repo, folder_id, &local, &server, keep_on_server).await? {
         let _ = tx.send(SyncEvent::MessageRemoved {
             folder_id,
-            uid: Uid(*uid),
+            uid: Uid(uid),
         });
     }
-    Ok(purged)
+    Ok(next)
+}
+
+/// Use the same account session and purge policy as the foreground sync.
+pub(crate) async fn reconcile_history<B: MailBackend>(
+    db: &Db,
+    backend: &mut B,
+    account: AccountId,
+    folder_id: FolderId,
+    upper: u32,
+    tx: &mpsc::UnboundedSender<SyncEvent>,
+) -> Result<()> {
+    let folders = FolderRepo::new(db.pool());
+    let folder = folders.get(folder_id).await?;
+    let keep = AccountRepo::new(db.pool())
+        .get(account)
+        .await?
+        .keep_on_server;
+    let next = reconcile_page(
+        backend,
+        &MessageRepo::new(db.pool()),
+        folder_id,
+        &folder.path,
+        keep,
+        upper,
+        tx,
+    )
+    .await?;
+    folders.advance_reconcile(folder_id, upper, next).await?;
+    Ok(())
 }

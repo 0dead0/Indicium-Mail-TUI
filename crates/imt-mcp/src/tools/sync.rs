@@ -45,9 +45,13 @@ pub(crate) fn account_id_from_folder_get(
 
 /// Map engine errors so a vanished folder stays `folder_id not found` (TOCTOU).
 pub(crate) fn map_sync_folder_engine_error(err: SyncError) -> anyhow::Error {
-    match err {
+    let mut cause = &err;
+    while let SyncError::Shared(shared) = cause {
+        cause = shared;
+    }
+    match cause {
         SyncError::Store(StoreError::NotFound) => anyhow::anyhow!("folder_id not found"),
-        other => other.into(),
+        _ => err.into(),
     }
 }
 

@@ -151,7 +151,7 @@ impl SyncEngine {
         };
         jobs::submit(&jobs, JobKind::User, |reply| AccountJob::SyncFolder {
             folder_id,
-            reply,
+            reply: reply.into(),
         })
         .await?;
         Ok(SyncFolderOutcome::Synced)
@@ -168,7 +168,7 @@ impl SyncEngine {
         };
         jobs::submit(&jobs, JobKind::Background, |reply| AccountJob::SyncFolder {
             folder_id,
-            reply,
+            reply: reply.into(),
         })
         .await
     }
@@ -188,7 +188,7 @@ impl SyncEngine {
             JobKind::User,
             AccountJob::SyncFolder {
                 folder_id,
-                reply: reply_tx,
+                reply: reply_tx.into(),
             },
         )?;
         Ok((SyncFolderOutcome::Synced, Some(reply_rx)))
@@ -212,7 +212,7 @@ impl SyncEngine {
             JobKind::Background,
             AccountJob::SyncFolder {
                 folder_id,
-                reply: reply_tx,
+                reply: reply_tx.into(),
             },
         )?;
         Ok(reply_rx)
@@ -750,7 +750,7 @@ mod ownership_tests {
         match enqueued.job {
             AccountJob::SyncFolder { folder_id, reply: job_reply } => {
                 assert_eq!(folder_id, fld.id);
-                let _ = job_reply.send(Ok(()));
+                job_reply.send(Ok(()));
             }
             other => panic!("expected SyncFolder, got {}", other.kind_label()),
         }

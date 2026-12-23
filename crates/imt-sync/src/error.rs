@@ -14,6 +14,9 @@ pub enum SyncError {
     /// Operation cancelled (e.g. shutdown).
     #[error("cancelled")]
     Cancelled,
+    /// One failure delivered to several folder-sync callers.
+    #[error(transparent)]
+    Shared(std::sync::Arc<SyncError>),
     /// Catch-all.
     #[error("{0}")]
     Other(String),

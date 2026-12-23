@@ -51,21 +51,49 @@ pub enum UidRange {
     All,
 }
 
+/// Collapse a slice of UIDs into sorted, deduplicated inclusive `(start, end)` runs.
+pub fn compress_uid_runs(uids: &[u32]) -> Vec<(u32, u32)> {
+    if uids.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs = Vec::new();
+    let mut start = sorted[0];
+    let mut end = sorted[0];
+    for &u in &sorted[1..] {
+        if u == end.saturating_add(1) {
+            end = u;
+        } else {
+            runs.push((start, end));
+            start = u;
+            end = u;
+        }
+    }
+    runs.push((start, end));
+    runs
+}
+
+/// Format a single `(start, end)` UID run as `"n"` or `"start:end"`.
+pub fn format_uid_run(start: u32, end: u32) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}:{end}")
+    }
+}
+
 impl UidRange {
-    /// Render this range as an IMAP UID set string (e.g. `1:10`, `1,5,9`, `1:*`).
+    /// Render this range as an IMAP UID set string (e.g. `1:10`, `1:5,8,10:12`, `1:*`).
     pub fn to_imap_set(&self) -> String {
         match self {
             UidRange::Range(start, end) => format!("{}:{}", start, end),
-            UidRange::Set(uids) => {
-                if uids.is_empty() {
-                    String::new()
-                } else {
-                    uids.iter()
-                        .map(|u| u.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                }
-            }
+            UidRange::Set(uids) => compress_uid_runs(uids)
+                .into_iter()
+                .map(|(s, e)| format_uid_run(s, e))
+                .collect::<Vec<_>>()
+                .join(","),
             UidRange::All => "1:*".to_string(),
         }
     }
@@ -201,4 +229,21 @@ pub trait MailBackend: Send {
     /// Begin an IDLE session against `folder`. Falls back to polling if the
     /// server does not advertise IDLE.
     async fn idle(&mut self, folder: &str) -> Result<IdleHandle>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uid_set_compresses_contiguous_runs_into_imap_ranges() {
+        // Given: unsorted/duplicate UIDs with contiguous runs and isolated UIDs
+        let range = UidRange::Set(vec![11, 1, 2, 3, 4, 5, 8, 10, 10, 12]);
+
+        // When: formatted as an IMAP UID set
+        let set = range.to_imap_set();
+
+        // Then: contiguous runs are compressed into start:end ranges
+        assert_eq!(set, "1:5,8,10:12");
+    }
 }

@@ -1220,7 +1220,7 @@ impl App {
                     self.current_account().map(|a| a.id),
                     self.current_folder().map(|f| f.id),
                 ) {
-                    self.data.refresh(Some(acc), Some(folder));
+                    self.data.refresh_background(Some(acc), Some(folder));
                 }
             }
         }
@@ -3851,6 +3851,33 @@ mod auto_refresh_current_folder_tests {
             ds.take_refreshes(),
             vec![(Some(acc_id), Some(folder_id))]
         );
+    }
+
+    #[test]
+    fn auto_refresh_uses_background_lane_while_manual_refresh_uses_user_lane() {
+        // Given: sample app with auto-refresh interval elapsed
+        let ds = InMemoryDataSource::sample();
+        let mut a = App::new(Arc::new(ds.clone()));
+        a.settings.auto_refresh_secs = 1;
+        a.last_auto_refresh_tick = 0;
+        a.ticks = 4;
+        let acc_id = a.accounts[0].account.id;
+        let folder_id = a.accounts[0].folders[a.sidebar_folder_idx].id;
+        let _ = ds.take_refreshes();
+        let _ = ds.take_background_refreshes();
+
+        // When: tick fires auto-refresh, then user triggers manual Refresh
+        a.tick();
+        let bg_after_auto = ds.take_background_refreshes();
+        let _ = ds.take_refreshes();
+        a.dispatch(KeyAction::Refresh);
+        let bg_after_manual = ds.take_background_refreshes();
+        let manual_refreshes = ds.take_refreshes();
+
+        // Then: auto-refresh went through refresh_background and manual refresh did not
+        assert_eq!(bg_after_auto, vec![(Some(acc_id), Some(folder_id))]);
+        assert!(bg_after_manual.is_empty());
+        assert_eq!(manual_refreshes, vec![(Some(acc_id), Some(folder_id))]);
     }
 }
 
