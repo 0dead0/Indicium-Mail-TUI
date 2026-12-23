@@ -1375,6 +1375,7 @@ dependencies = [
  "imt-sync",
  "imt-tui",
  "lru",
+ "ratatui",
  "rpassword",
  "serde",
  "tokio",

@@ -195,6 +195,26 @@ impl<'a> MessageRepo<'a> {
         rows.iter().map(row_to_message).collect()
     }
 
+    /// List messages in a folder strictly older than `(before_date, before_uid)`,
+    /// ordered newest first (`internal_date DESC, uid DESC`).
+    pub async fn list_by_folder_before(
+        &self,
+        folder_id: FolderId,
+        before_date: DateTime<Utc>,
+        before_uid: Uid,
+        limit: u32,
+    ) -> Result<Vec<Message>> {
+        let folder_bytes = uuid_bytes(&folder_id.0);
+        let rows = sqlx::query(LIST_BY_FOLDER_BEFORE)
+            .bind(&folder_bytes)
+            .bind(before_date)
+            .bind(before_uid.0 as i64)
+            .bind(limit as i64)
+            .fetch_all(self.0)
+            .await?;
+        rows.iter().map(row_to_message).collect()
+    }
+
     /// Replace the flag set for a message.
     pub async fn update_flags(&self, id: MessageId, flags: &[Flag]) -> Result<()> {
         let id_bytes = uuid_bytes(&id.0);
@@ -258,7 +278,17 @@ const LIST_BY_FOLDER: &str =
      subject, date, internal_date, flags_json, size, snippet, \
      body_text, body_html, attachments_json, has_body, has_attachments \
      FROM messages WHERE folder_id = ?1 \
-     ORDER BY internal_date DESC LIMIT ?2 OFFSET ?3";
+     ORDER BY internal_date DESC, uid DESC LIMIT ?2 OFFSET ?3";
+
+const LIST_BY_FOLDER_BEFORE: &str =
+    "SELECT id, account_id, folder_id, thread_id, uid, \
+     rfc_message_id, in_reply_to, references_json, \
+     from_json, to_json, cc_json, bcc_json, reply_to_json, \
+     subject, date, internal_date, flags_json, size, snippet, \
+     body_text, body_html, attachments_json, has_body, has_attachments \
+     FROM messages WHERE folder_id = ?1 \
+     AND (internal_date < ?2 OR (internal_date = ?2 AND uid < ?3)) \
+     ORDER BY internal_date DESC, uid DESC LIMIT ?4";
 
 #[allow(dead_code)]
 const _COLUMNS_REF: &str = COLUMNS;

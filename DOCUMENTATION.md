@@ -176,6 +176,6 @@ Logs are written to `~/.local/share/indicium-mail-tui/imt.log` (rotating is the 
 
 - `APPENDUID` is not extracted from IMAP responses (async-imap 0.10 limitation). After a `send` we wait for the next folder sync to discover the canonical UID rather than inserting a stub.
 - `thread_id` is not populated by the sync engine; the message list is flat. Conversations are reconstructed on demand for the thread view (`t`) from RFC 822 references only.
-- Per-folder index in the sidebar updates on tick; very large mailboxes (>10000 messages) may want pagination beyond the current 500-row cap
+- Per-folder index in the sidebar updates on tick; the message list loads in 500-message pages on scroll, while in-app `/` search currently searches only loaded snapshot messages.
 - `xdg-open` is used to launch the OAuth2 authorization URL; on macOS use `open` (set via `$BROWSER` or a shell alias)
 - IMAP connections are opened per-operation for `move`, `set_flag`, `fetch_body`, `sync_folder`. A connection-reuse refactor would reduce per-op TLS handshake overhead but is not yet wired in.

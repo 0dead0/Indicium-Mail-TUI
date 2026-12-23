@@ -44,18 +44,28 @@ pub enum Command {
     EmptyTrash { folder: FolderId },
 }
 
-/// Sync-trait adapter the TUI talks to. All write methods enqueue a `Command`.
+/// Sync-trait adapter the TUI talks to. Network writes enqueue a `Command`;
+/// local SQLite pagination runs immediately on a spawned task so it never
+/// stalls behind queued IMAP `FetchBody` / `SyncFolder` jobs.
 #[derive(Clone)]
 pub struct SyncDataSource {
     pub snapshot: Snapshot,
+    pub db: Arc<Db>,
+    pub rt: tokio::runtime::Handle,
     pub commands: mpsc::UnboundedSender<Command>,
     pub in_flight_bodies: Arc<Mutex<HashSet<MessageId>>>,
 }
 
 impl SyncDataSource {
-    pub fn new(snapshot: Snapshot, commands: mpsc::UnboundedSender<Command>) -> Self {
+    pub fn new(
+        snapshot: Snapshot,
+        db: Arc<Db>,
+        commands: mpsc::UnboundedSender<Command>,
+    ) -> Self {
         Self {
             snapshot,
+            db,
+            rt: tokio::runtime::Handle::current(),
             commands,
             in_flight_bodies: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -96,7 +106,9 @@ impl DataSource for SyncDataSource {
             // Defensive: should be a no-op given the pre-sorted invariant maintained
             // by snapshot inserts. Kept as a fallback against any path that pushes
             // unsorted (e.g. bulk reloads from the DB whose ordering is trusted).
-            msgs.sort_unstable_by(|a, b| b.internal_date.cmp(&a.internal_date));
+            msgs.sort_unstable_by(|a, b| {
+                (b.internal_date, b.uid.0).cmp(&(a.internal_date, a.uid.0))
+            });
             msgs
         })
     }
@@ -336,6 +348,22 @@ impl DataSource for SyncDataSource {
         };
         let _ = self.commands.send(cmd);
     }
+
+    fn load_more_messages(&self, folder: FolderId) {
+        if self.snapshot.begin_load_more(folder) {
+            let snapshot = self.snapshot.clone();
+            let db = self.db.clone();
+            self.rt.spawn(async move {
+                if let Err(e) = snapshot.load_more_messages(&db, folder).await {
+                    snapshot.push_notification(format!("Load older messages failed: {}", e));
+                }
+            });
+        }
+    }
+
+    fn is_loading_more(&self, folder: FolderId) -> bool {
+        self.snapshot.is_loading_more(folder)
+    }
 }
 
 /// Handle commands by dispatching to the `SyncEngine`. Runs until the
@@ -462,6 +490,218 @@ pub async fn command_worker(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod e2e_pagination_tests {
+    use super::*;
+    use imt_core::{
+        Address, AuthMethod, ImapConfig, Message, MessageHeaders, SmtpConfig, Tls, Uid,
+    };
+    use imt_store::{AccountRepo, FolderRepo, MessageRepo};
+    use imt_tui::keymap::{Focus, KeyAction};
+    use imt_tui::{ui, App};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::time::Duration;
+
+    fn render_screen_text(app: &mut App) -> String {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui::draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    async fn seed_inbox_with_messages(
+        count: u32,
+    ) -> (std::path::PathBuf, Arc<Db>, Snapshot, SyncDataSource, mpsc::UnboundedReceiver<Command>) {
+        let path = std::env::temp_dir().join(format!(
+            "imt-e2e-pagination-{}.sqlite3",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let db = Arc::new(Db::open(&path).await.unwrap());
+        let pool = db.pool();
+
+        let auth = AuthMethod::Password {
+            username: "me@example.com".into(),
+        };
+        let account = Account {
+            id: AccountId::new(),
+            display_name: "Me".into(),
+            address: Address::named("Me", "me@example.com"),
+            imap: ImapConfig {
+                host: "imap".into(),
+                port: 993,
+                tls: Tls::Implicit,
+                auth: auth.clone(),
+            },
+            smtp: SmtpConfig {
+                host: "smtp".into(),
+                port: 465,
+                tls: Tls::Implicit,
+                auth,
+            },
+            order: 0,
+            keep_on_server: true,
+        };
+        AccountRepo::new(pool).upsert(&account).await.unwrap();
+
+        let folder = Folder {
+            id: FolderId::new(),
+            account_id: account.id,
+            path: "INBOX".into(),
+            name: "INBOX".into(),
+            role: FolderRole::Inbox,
+            uid_validity: 1,
+            uid_next: count + 1,
+            message_count: count,
+            unread_count: count,
+        };
+        FolderRepo::new(pool).upsert(&folder).await.unwrap();
+
+        let repo = MessageRepo::new(pool);
+        for i in 1..=count {
+            let ts = chrono::DateTime::from_timestamp(1_700_000_000 + (i as i64) * 60, 0).unwrap();
+            let msg = Message {
+                id: MessageId::new(),
+                account_id: account.id,
+                folder_id: folder.id,
+                thread_id: None,
+                uid: Uid(i),
+                headers: MessageHeaders {
+                    rfc_message_id: Some(format!("<e2e-{i}@example.com>")),
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    from: vec![Address::named("Sender", "sender@example.com")],
+                    to: vec![Address::named("Me", "me@example.com")],
+                    cc: Vec::new(),
+                    bcc: Vec::new(),
+                    reply_to: Vec::new(),
+                    subject: format!("Mail #{i}"),
+                    date: ts,
+                },
+                flags: Vec::new(),
+                size: 100,
+                body: None,
+                has_attachments: false,
+                snippet: format!("Snippet #{i}"),
+                internal_date: ts,
+            };
+            repo.upsert_envelope(&msg).await.unwrap();
+        }
+
+        let snapshot = Snapshot::new();
+        snapshot.hydrate_from_db(&db).await.unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let data = SyncDataSource::new(snapshot.clone(), db.clone(), cmd_tx);
+        (path, db, snapshot, data, cmd_rx)
+    }
+
+    async fn wait_for_loaded_count(app: &mut App, expected: usize) {
+        for _ in 0..100 {
+            app.tick();
+            if app.messages.len() == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "timed out waiting for app.messages.len() == {} (got {})",
+            expected,
+            app.messages.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn scroll_to_bottom_loads_next_pages_immediately_even_when_imap_queue_is_blocked() {
+        // Given: real SQLite DB with 1050 messages in INBOX, hydrated snapshot (500 loaded),
+        //        and an intentionally unconsumed IMAP command queue (simulating slow FetchBody/SyncFolder)
+        let (path, _db, _snapshot, data, _blocked_cmd_rx) = seed_inbox_with_messages(1050).await;
+        let mut app = App::new(Arc::new(data));
+        app.focus = Focus::MessageList;
+
+        // Then: initial rendered TUI shows 500/1050 in the list pane title
+        assert_eq!(app.messages.len(), 500);
+        let initial_frame = render_screen_text(&mut app);
+        assert!(
+            initial_frame.contains("500/1050"),
+            "expected 500/1050 in initial frame:\n{initial_frame}"
+        );
+
+        // When: user jumps to the last loaded message (G) while IMAP queue is blocked
+        app.dispatch(KeyAction::Bottom);
+        wait_for_loaded_count(&mut app, 1000).await;
+
+        // Then: next 500 older messages load immediately and rendered UI updates to 1000/1050
+        let second_frame = render_screen_text(&mut app);
+        assert!(
+            second_frame.contains("1000/1050"),
+            "expected 1000/1050 in frame after first load-more:\n{second_frame}"
+        );
+
+        // When: user jumps to the bottom again
+        app.dispatch(KeyAction::Bottom);
+        wait_for_loaded_count(&mut app, 1050).await;
+
+        // Then: final 50 messages load and truncated ratio disappears from the title
+        let final_frame = render_screen_text(&mut app);
+        assert!(
+            !final_frame.contains("/1050"),
+            "expected complete title without /1050 ratio:\n{final_frame}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn scroll_to_bottom_stops_cleanly_when_local_db_exhausted_below_server_count() {
+        // Tests that when local SQLite has fewer messages than IMAP folder.message_count
+        // (e.g. during backfill of an 88k inbox), load-more stops cleanly once local rows run out.
+        // Given: SQLite has 550 local messages while folder.message_count reports 88094
+        let (path, _db, snapshot, data, _cmd_rx) = seed_inbox_with_messages(550).await;
+        let folder_id = snapshot.read(|s| {
+            s.folders_by_account
+                .values()
+                .flatten()
+                .next()
+                .expect("inbox")
+                .id
+        });
+        snapshot.write(|s| {
+            for fs in s.folders_by_account.values_mut() {
+                if let Some(f) = fs.iter_mut().find(|f| f.id == folder_id) {
+                    f.message_count = 88_094;
+                }
+            }
+        });
+        let mut app = App::new(Arc::new(data));
+        app.focus = Focus::MessageList;
+
+        // When: user jumps to the bottom to load the remaining 50 local messages
+        app.dispatch(KeyAction::Bottom);
+        wait_for_loaded_count(&mut app, 550).await;
+
+        // When: user scrolls down / jumps to bottom again after local rows are exhausted
+        app.dispatch(KeyAction::Bottom);
+        app.dispatch(KeyAction::Down);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        app.tick();
+
+        // Then: list stays at 550 messages and loading_more does not spin or loop
+        assert_eq!(app.messages.len(), 550);
+        assert!(!snapshot.is_loading_more(folder_id));
+        assert!(!snapshot.begin_load_more(folder_id));
+
+        let _ = std::fs::remove_file(&path);
     }
 }
 

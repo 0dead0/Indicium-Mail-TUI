@@ -1647,6 +1647,9 @@ impl App {
                 self.message_idx = new;
                 self.refresh_body();
             }
+            if delta > 0 {
+                self.maybe_load_more_messages();
+            }
         } else if Self::rect_contains(self.ui_sidebar, col, row) {
             for _ in 0..delta.unsigned_abs() {
                 if delta > 0 {
@@ -2636,6 +2639,7 @@ impl App {
                     self.message_idx += 1;
                     self.refresh_body();
                 }
+                self.maybe_load_more_messages();
             }
             Focus::Reader => {
                 self.reader_scroll = self.reader_scroll.saturating_add(1);
@@ -2725,6 +2729,9 @@ impl App {
                 let new = (self.message_idx as i32 + delta).clamp(0, self.messages.len().saturating_sub(1) as i32) as usize;
                 self.message_idx = new;
                 self.refresh_body();
+                if delta > 0 {
+                    self.maybe_load_more_messages();
+                }
             }
             Focus::Reader => {
                 if delta < 0 {
@@ -2745,6 +2752,20 @@ impl App {
         if self.focus == Focus::MessageList {
             self.message_idx = idx.min(self.messages.len().saturating_sub(1));
             self.refresh_body();
+            self.maybe_load_more_messages();
+        }
+    }
+
+    /// When the cursor reaches the last loaded message and the folder has more
+    /// messages than currently loaded, ask the data source for the next page.
+    fn maybe_load_more_messages(&self) {
+        if self.messages.is_empty() || self.message_idx + 1 < self.messages.len() {
+            return;
+        }
+        if let Some(folder) = self.current_folder() {
+            if (folder.message_count as usize) > self.messages.len() {
+                self.data.load_more_messages(folder.id);
+            }
         }
     }
 
@@ -3621,5 +3642,97 @@ mod folder_open_debounce_tests {
         // Then: messages load and no sync is requested
         assert_eq!(message_ids(&a.messages), data_message_ids(&a, sent_id));
         assert!(ds.take_refreshes().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod message_list_pagination_tests {
+    use super::*;
+    use crate::data::InMemoryDataSource;
+    use crate::ui::list::format_list_title;
+    use ratatui::layout::Rect;
+    use std::sync::Arc;
+
+    fn app_with_truncated_inbox() -> (InMemoryDataSource, App, FolderId) {
+        let ds = InMemoryDataSource::sample();
+        let mut a = App::new(Arc::new(ds.clone()));
+        let folder_id = a.current_folder().expect("inbox").id;
+        let total = (a.messages.len() as u32) + 500;
+        ds.set_folder_message_count(folder_id, total);
+        a.tick();
+        a.focus = Focus::MessageList;
+        let _ = ds.take_load_more_calls();
+        (ds, a, folder_id)
+    }
+
+    #[test]
+    fn moving_down_to_last_loaded_message_requests_load_more() {
+        // Given: folder with more messages on disk than currently loaded
+        let (ds, mut a, folder_id) = app_with_truncated_inbox();
+        let last_idx = a.messages.len() - 1;
+        a.message_idx = last_idx - 1;
+
+        // When: user presses Down to reach the last loaded message
+        a.dispatch(KeyAction::Down);
+
+        // Then: load_more_messages is requested for the current folder
+        assert_eq!(a.message_idx, last_idx);
+        assert_eq!(ds.take_load_more_calls(), vec![folder_id]);
+    }
+
+    #[test]
+    fn page_down_bottom_and_scroll_wheel_request_load_more() {
+        // Given: folder with more messages than currently loaded
+        let (ds, mut a, folder_id) = app_with_truncated_inbox();
+        a.ui_list = Rect::new(0, 0, 40, 20);
+
+        // When: user presses PageDown to the end
+        a.message_idx = a.messages.len().saturating_sub(5);
+        a.dispatch(KeyAction::PageDown);
+        // Then: load_more_messages is triggered
+        assert_eq!(ds.take_load_more_calls(), vec![folder_id]);
+
+        // When: user jumps to Bottom (G)
+        a.message_idx = 0;
+        a.dispatch(KeyAction::Bottom);
+        // Then: load_more_messages is triggered
+        assert_eq!(ds.take_load_more_calls(), vec![folder_id]);
+
+        // When: user scrolls mouse wheel down at the bottom
+        a.scroll_at(5, 5, 3);
+        // Then: load_more_messages is triggered
+        assert_eq!(ds.take_load_more_calls(), vec![folder_id]);
+    }
+
+    #[test]
+    fn reaching_bottom_does_not_load_more_when_all_messages_are_loaded() {
+        // Given: folder where loaded messages equal folder.message_count
+        let ds = InMemoryDataSource::sample();
+        let mut a = App::new(Arc::new(ds.clone()));
+        let folder_id = a.current_folder().expect("inbox").id;
+        ds.set_folder_message_count(folder_id, a.messages.len() as u32);
+        a.tick();
+        a.focus = Focus::MessageList;
+        let _ = ds.take_load_more_calls();
+
+        // When: user jumps to the bottom and presses Down
+        a.dispatch(KeyAction::Bottom);
+        a.dispatch(KeyAction::Down);
+
+        // Then: no load_more_messages call is issued
+        assert!(ds.take_load_more_calls().is_empty());
+    }
+
+    #[test]
+    fn list_title_shows_loaded_vs_total_and_loading_spinner() {
+        // Given: folder with 500 loaded out of 88094 total
+        let truncated = format_list_title("INBOX", 12, 500, 88094, false, '⠋');
+        let loading = format_list_title("INBOX", 12, 500, 88094, true, '⠋');
+        let complete = format_list_title("INBOX", 12, 50, 50, false, '⠋');
+
+        // Then: truncated shows loaded/total, loading adds spinner, complete omits ratio
+        assert_eq!(truncated, " INBOX (12 unread · 500/88094) ");
+        assert_eq!(loading, " INBOX (12 unread · 500/88094 ⠋ loading...) ");
+        assert_eq!(complete, " INBOX (12 unread) ");
     }
 }
