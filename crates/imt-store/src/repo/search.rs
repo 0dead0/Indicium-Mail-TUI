@@ -1,11 +1,12 @@
 //! FTS5-backed message search with optional `after:` / `before:` date filters.
 
-use imt_core::{is_empty_search, parse_search_query, AccountId, MessageId};
+use imt_core::{is_empty_search, parse_search_query, AccountId, FolderId, Message, MessageId};
 use sqlx::QueryBuilder;
 use sqlx::Row;
 use sqlx::Sqlite;
 use sqlx::SqlitePool;
 
+use crate::repo::messages::{row_to_message, SEARCH_ENVELOPE_COLUMNS};
 use crate::repo::{uuid_bytes, uuid_from_slice};
 use crate::{Result, StoreError};
 
@@ -36,33 +37,73 @@ impl<'a> SearchRepo<'a> {
         }
 
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT m.id AS id FROM messages m ");
-        if parsed.text.is_empty() {
-            qb.push("WHERE 1=1");
-        } else {
-            let escaped = escape_fts_query(&parsed.text);
-            qb.push("JOIN messages_fts f ON f.rowid = m.rowid WHERE messages_fts MATCH ");
-            qb.push_bind(escaped);
-        }
-
-        if let Some(acc) = account_id {
-            qb.push(" AND m.account_id = ");
-            qb.push_bind(uuid_bytes(&acc.0));
-        }
-        if let Some(after) = parsed.after {
-            qb.push(" AND m.internal_date >= ");
-            qb.push_bind(after);
-        }
-        if let Some(before) = parsed.before {
-            qb.push(" AND m.internal_date < ");
-            qb.push_bind(before);
-        }
-
-        qb.push(" ORDER BY m.internal_date DESC LIMIT ");
-        qb.push_bind(limit as i64);
+        push_search_clauses(&mut qb, &parsed, account_id, None, limit, false);
 
         let rows = qb.build().fetch_all(self.0).await?;
         ids_from_rows(rows)
     }
+
+    /// Return a page of TUI envelopes using token prefixes,
+    /// optionally constrained to an account and/or folder.
+    pub async fn query_messages(
+        &self,
+        account_id: Option<AccountId>,
+        folder_id: Option<FolderId>,
+        query: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<Message>> {
+        let parsed = parse_search_query(query);
+        if is_empty_search(&parsed) {
+            return Ok(Vec::new());
+        }
+
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT ");
+        qb.push(SEARCH_ENVELOPE_COLUMNS);
+        qb.push(" FROM messages m ");
+        push_search_clauses(&mut qb, &parsed, account_id, folder_id, limit, true);
+        qb.push(" OFFSET ").push_bind(i64::from(offset));
+
+        let rows = qb.build().fetch_all(self.0).await?;
+        rows.iter().map(row_to_message).collect()
+    }
+}
+
+fn push_search_clauses(
+    qb: &mut QueryBuilder<Sqlite>,
+    parsed: &imt_core::ParsedSearchQuery,
+    account_id: Option<AccountId>,
+    folder_id: Option<FolderId>,
+    limit: u32,
+    prefix: bool,
+) {
+    if parsed.text.is_empty() {
+        qb.push("WHERE 1=1");
+    } else {
+        let escaped = escape_fts_query(&parsed.text, prefix);
+        qb.push("JOIN messages_fts f ON f.rowid = m.rowid WHERE messages_fts MATCH ");
+        qb.push_bind(escaped);
+    }
+
+    if let Some(acc) = account_id {
+        qb.push(" AND m.account_id = ");
+        qb.push_bind(uuid_bytes(&acc.0));
+    }
+    if let Some(folder) = folder_id {
+        qb.push(" AND m.folder_id = ");
+        qb.push_bind(uuid_bytes(&folder.0));
+    }
+    if let Some(after) = parsed.after {
+        qb.push(" AND m.internal_date >= ");
+        qb.push_bind(after);
+    }
+    if let Some(before) = parsed.before {
+        qb.push(" AND m.internal_date < ");
+        qb.push_bind(before);
+    }
+
+    qb.push(" ORDER BY m.internal_date DESC, m.uid DESC, m.id DESC LIMIT ");
+    qb.push_bind(limit as i64);
 }
 
 fn ids_from_rows(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<MessageId>> {
@@ -76,14 +117,15 @@ fn ids_from_rows(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<MessageId>> {
 }
 
 /// Quote each whitespace-split token to defang FTS5 syntax in user input.
-fn escape_fts_query(input: &str) -> String {
+fn escape_fts_query(input: &str, prefix: bool) -> String {
     let mut parts = Vec::new();
+    let suffix = if prefix { "*" } else { "" };
     for tok in input.split_whitespace() {
         let cleaned: String = tok.replace('"', "");
         if cleaned.is_empty() {
             continue;
         }
-        parts.push(format!("\"{}\"", cleaned));
+        parts.push(format!("\"{cleaned}\"{suffix}"));
     }
     if parts.is_empty() {
         "\"\"".to_string()
@@ -498,5 +540,247 @@ mod after_date_tests {
         assert_eq!(ids, vec![recent.id]);
 
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod scoped_message_search_tests {
+    use super::*;
+    use crate::{AccountRepo, Db, FolderRepo, MessageRepo};
+    use chrono::{DateTime, Utc};
+    use imt_core::{
+        Account, AccountId, Address, AuthMethod, Folder, FolderId, FolderRole, ImapConfig,
+        Message, MessageBody, MessageHeaders, MessageId, SmtpConfig, Tls, Uid,
+    };
+
+    struct ScopedSearchFixture {
+        path: std::path::PathBuf,
+        db: Db,
+        acc1: AccountId,
+        acc1_inbox: FolderId,
+        acc2: AccountId,
+        msg_acc1_inbox: MessageId,
+        msg_acc1_sent: MessageId,
+        msg_acc2_inbox: MessageId,
+    }
+
+    impl Drop for ScopedSearchFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn make_account(email: &str) -> Account {
+        let auth = AuthMethod::Password {
+            username: email.into(),
+        };
+        Account {
+            id: AccountId::new(),
+            display_name: email.into(),
+            address: Address::named(email, email),
+            imap: ImapConfig {
+                host: "imap".into(),
+                port: 993,
+                tls: Tls::Implicit,
+                auth: auth.clone(),
+            },
+            smtp: SmtpConfig {
+                host: "smtp".into(),
+                port: 465,
+                tls: Tls::Implicit,
+                auth,
+            },
+            order: 0,
+            keep_on_server: true,
+        }
+    }
+
+    fn make_folder(account_id: AccountId, name: &str, role: FolderRole) -> Folder {
+        Folder {
+            id: FolderId::new(),
+            account_id,
+            path: name.into(),
+            name: name.into(),
+            role,
+            uid_validity: 1,
+            uid_next: 100,
+            message_count: 1,
+            unread_count: 0,
+        }
+    }
+
+    fn make_message(
+        account_id: AccountId,
+        folder_id: FolderId,
+        uid: u32,
+        subject: &str,
+        internal_date: DateTime<Utc>,
+    ) -> Message {
+        Message {
+            id: MessageId::new(),
+            account_id,
+            folder_id,
+            thread_id: None,
+            uid: Uid(uid),
+            headers: MessageHeaders {
+                rfc_message_id: Some(format!("<{uid}@example.com>")),
+                in_reply_to: None,
+                references: vec![],
+                from: vec![Address::new("shop@playsklep.example")],
+                to: vec![Address::new("me@example.com")],
+                cc: vec![],
+                bcc: vec![],
+                reply_to: vec![],
+                subject: subject.into(),
+                date: internal_date,
+            },
+            flags: vec![],
+            size: 100,
+            snippet: subject.into(),
+            body: None,
+            has_attachments: false,
+            internal_date,
+        }
+    }
+
+    async fn given_two_accounts_with_matching_messages() -> ScopedSearchFixture {
+        let path = std::env::temp_dir().join(format!(
+            "imt-scoped-search-{}.sqlite3",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let db = Db::open(&path).await.unwrap();
+        let acc1 = make_account("one@example.com");
+        let acc2 = make_account("two@example.com");
+        AccountRepo::new(db.pool()).upsert(&acc1).await.unwrap();
+        AccountRepo::new(db.pool()).upsert(&acc2).await.unwrap();
+
+        let acc1_inbox = make_folder(acc1.id, "INBOX", FolderRole::Inbox);
+        let acc1_sent = make_folder(acc1.id, "Sent", FolderRole::Sent);
+        let acc2_inbox = make_folder(acc2.id, "INBOX", FolderRole::Inbox);
+        let frepo = FolderRepo::new(db.pool());
+        frepo.upsert(&acc1_inbox).await.unwrap();
+        frepo.upsert(&acc1_sent).await.unwrap();
+        frepo.upsert(&acc2_inbox).await.unwrap();
+
+        let mrepo = MessageRepo::new(db.pool());
+        let t1 = DateTime::from_timestamp(1_700_000_100, 0).unwrap();
+        let t2 = DateTime::from_timestamp(1_700_000_200, 0).unwrap();
+        let t3 = DateTime::from_timestamp(1_700_000_300, 0).unwrap();
+
+        let m_acc1_inbox = make_message(acc1.id, acc1_inbox.id, 1, "Order from playsklep", t1);
+        let m_acc1_sent = make_message(acc1.id, acc1_sent.id, 2, "Re: playsklep receipt", t2);
+        let m_acc2_inbox = make_message(acc2.id, acc2_inbox.id, 3, "Other account playsklep", t3);
+
+        mrepo.upsert_envelope(&m_acc1_inbox).await.unwrap();
+        mrepo
+            .set_body(
+                m_acc1_inbox.id,
+                &MessageBody {
+                    text_plain: Some("Full playsklep order body".into()),
+                    text_html: None,
+                    attachments: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        mrepo.upsert_envelope(&m_acc1_sent).await.unwrap();
+        mrepo.upsert_envelope(&m_acc2_inbox).await.unwrap();
+
+        ScopedSearchFixture {
+            path,
+            db,
+            acc1: acc1.id,
+            acc1_inbox: acc1_inbox.id,
+            acc2: acc2.id,
+            msg_acc1_inbox: m_acc1_inbox.id,
+            msg_acc1_sent: m_acc1_sent.id,
+            msg_acc2_inbox: m_acc2_inbox.id,
+        }
+    }
+
+    async fn when_searching_messages(
+        db: &Db,
+        account_id: Option<AccountId>,
+        folder_id: Option<FolderId>,
+        query: &str,
+    ) -> Vec<Message> {
+        SearchRepo::new(db.pool())
+            .query_messages(account_id, folder_id, query, 50, 0)
+            .await
+            .unwrap()
+    }
+
+    fn then_returned_ids_are(results: &[Message], expected: &[MessageId]) {
+        let actual: Vec<MessageId> = results.iter().map(|m| m.id).collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn folder_scoped_query_returns_only_matching_envelopes() {
+        // Tests that SearchRepo::query_messages filters by folder_id without loading stored bodies.
+        // Given: two accounts with matching messages across INBOX and Sent
+        let fx = given_two_accounts_with_matching_messages().await;
+
+        // When: searching within acc1 INBOX
+        let results =
+            when_searching_messages(&fx.db, Some(fx.acc1), Some(fx.acc1_inbox), "playsklep").await;
+
+        // Then: only the acc1 INBOX message is returned, without its stored body
+        then_returned_ids_are(&results, &[fx.msg_acc1_inbox]);
+        assert!(results[0].body.is_none());
+    }
+
+    #[tokio::test]
+    async fn account_scoped_query_returns_all_folders_newest_first() {
+        // Tests that SearchRepo::query_messages with account_id only returns all matching folders for that account newest-first.
+        // Given: two accounts with matching messages across INBOX and Sent
+        let fx = given_two_accounts_with_matching_messages().await;
+
+        // When: searching across all folders of acc1
+        let results = when_searching_messages(&fx.db, Some(fx.acc1), None, "playsklep").await;
+
+        // Then: both acc1 messages are returned newest-first, excluding acc2
+        then_returned_ids_are(&results, &[fx.msg_acc1_sent, fx.msg_acc1_inbox]);
+        assert_ne!(fx.acc1, fx.acc2);
+    }
+
+    #[tokio::test]
+    async fn global_query_returns_matches_across_all_accounts() {
+        // Tests that SearchRepo::query_messages with no account/folder scope returns all matches newest-first.
+        // Given: two accounts with matching messages across INBOX and Sent
+        let fx = given_two_accounts_with_matching_messages().await;
+
+        // When: searching with no account or folder constraint
+        let results = when_searching_messages(&fx.db, None, None, "playsklep").await;
+
+        // Then: all three messages are returned newest-first
+        then_returned_ids_are(
+            &results,
+            &[fx.msg_acc2_inbox, fx.msg_acc1_sent, fx.msg_acc1_inbox],
+        );
+    }
+
+    #[tokio::test]
+    async fn prefix_query_matches_partial_word_in_fts5() {
+        // Tests that incremental typing (prefix like "play") matches full tokens ("playsklep") via FTS5.
+        // Given: two accounts with matching messages containing "playsklep"
+        let fx = given_two_accounts_with_matching_messages().await;
+
+        // When: searching by a word prefix within acc1 INBOX
+        let results =
+            when_searching_messages(&fx.db, Some(fx.acc1), Some(fx.acc1_inbox), "play").await;
+
+        // Then: the message containing "playsklep" is returned
+        then_returned_ids_are(&results, &[fx.msg_acc1_inbox]);
+    }
+
+    #[tokio::test]
+    async fn mcp_search_requires_whole_tokens() {
+        // Given messages containing only the longer token "playsklep".
+        let fx = given_two_accounts_with_matching_messages().await;
+        // When MCP searches for a prefix.
+        let ids = SearchRepo::new(fx.db.pool()).query(None, "play", 50).await.unwrap();
+        // Then incremental TUI matching does not affect MCP.
+        assert!(ids.is_empty());
     }
 }

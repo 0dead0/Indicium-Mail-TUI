@@ -20,6 +20,14 @@ pub trait DataSource: Send + Sync {
     fn messages(&self, folder: FolderId) -> Vec<Message>;
     /// Cached full body for a message, if already loaded. Does not trigger a network fetch.
     fn message_body(&self, message: MessageId) -> Option<MessageBody>;
+    /// Changes to hits that may be outside the visible folder window.
+    fn search_revision(&self) -> u64 {
+        0
+    }
+    /// Read a selected search hit from local storage on a cache miss.
+    fn stored_search_body(&self, _message: MessageId) -> Option<MessageBody> {
+        None
+    }
     /// Request an asynchronous fetch of the full body for `message` if not cached. Default: no-op.
     fn request_body(&self, _message: MessageId) {}
     /// True while a body fetch for `message` is already in flight (skip redundant retries).
@@ -38,10 +46,51 @@ pub trait DataSource: Send + Sync {
     fn send(&self, draft: &Draft) -> anyhow::Result<()>;
     /// Mark a message read.
     fn mark_read(&self, message: MessageId);
-    /// Toggle the flagged state of a message.
-    fn toggle_flag(&self, message: MessageId);
+    /// Set the flagged state of a message.
+    fn set_flagged(&self, message: MessageId, flagged: bool);
     /// Search for messages matching `query`. Returns matching message ids.
     fn search(&self, query: &str) -> Vec<MessageId>;
+    /// Search for a page of envelopes matching `query`, optionally scoped to an account
+    /// and/or folder, ordered newest-first.
+    ///
+    /// Default implementation filters the in-memory folder envelopes.
+    fn search_messages(
+        &self,
+        account: Option<AccountId>,
+        folder: Option<FolderId>,
+        query: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Vec<Message> {
+        let parsed = imt_core::parse_search_query(query);
+        if query.is_empty() || imt_core::is_empty_search(&parsed) {
+            return Vec::new();
+        }
+        let folders: Vec<FolderId> = match (account, folder) {
+            (_, Some(fid)) => vec![fid],
+            (Some(aid), None) => self.folders(aid).into_iter().map(|f| f.id).collect(),
+            (None, None) => self
+                .accounts()
+                .into_iter()
+                .flat_map(|a| self.folders(a.id))
+                .map(|f| f.id)
+                .collect(),
+        };
+        let mut out = Vec::new();
+        for fid in folders {
+            for m in self.messages(fid) {
+                if imt_core::matches_message(&m, &parsed) {
+                    out.push(m);
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            b.internal_date
+                .cmp(&a.internal_date)
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
+        out.into_iter().skip(offset as usize).take(limit as usize).collect()
+    }
     /// Add a new account from an onboarding form. Default: not supported.
     fn add_account(&self, _form: NewAccountForm) -> anyhow::Result<AccountId> {
         anyhow::bail!("add_account not supported by this data source")
@@ -463,14 +512,13 @@ impl DataSource for InMemoryDataSource {
         Ok(())
     }
 
-    fn toggle_flag(&self, message: MessageId) {
+    fn set_flagged(&self, message: MessageId, flagged: bool) {
         let mut store = self.inner.lock().unwrap();
         for msgs in store.messages.values_mut() {
             for m in msgs.iter_mut() {
                 if m.id == message {
-                    if let Some(idx) = m.flags.iter().position(|f| matches!(f, Flag::Flagged)) {
-                        m.flags.remove(idx);
-                    } else {
+                    m.flags.retain(|f| *f != Flag::Flagged);
+                    if flagged {
                         m.flags.push(Flag::Flagged);
                     }
                 }

@@ -13,7 +13,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let line = Line::from(vec![
         Span::styled(" / ", theme::accent()),
         Span::styled(app.search_input.value().to_string(), theme::normal()),
-        Span::styled(format!("  ({} matches)", app.messages.len()), theme::muted()),
+        Span::styled(format!("  ({}{} matches)", app.messages.len(), if app.more_search_hits { "+" } else { "" }), theme::muted()),
         Span::styled("  Enter: keep filter  Esc: clear", theme::muted()),
     ]);
     let p = Paragraph::new(line).style(theme::status());

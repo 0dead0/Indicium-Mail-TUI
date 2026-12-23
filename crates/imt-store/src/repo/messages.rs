@@ -311,7 +311,13 @@ const LIST_BY_FOLDER_BEFORE: &str =
 #[allow(dead_code)]
 const _COLUMNS_REF: &str = COLUMNS;
 
-fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
+pub(crate) const SEARCH_ENVELOPE_COLUMNS: &str = "m.id, m.account_id, m.folder_id, m.thread_id, m.uid, \
+    m.rfc_message_id, m.in_reply_to, m.references_json, \
+    m.from_json, m.to_json, m.cc_json, m.bcc_json, m.reply_to_json, \
+    m.subject, m.date, m.internal_date, m.flags_json, m.size, m.snippet, \
+    NULL AS body_text, NULL AS body_html, '[]' AS attachments_json, 0 AS has_body, m.has_attachments";
+
+pub(crate) fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message> {
     let id_bytes: Vec<u8> = row.try_get("id")?;
     let acc_bytes: Vec<u8> = row.try_get("account_id")?;
     let folder_bytes: Vec<u8> = row.try_get("folder_id")?;

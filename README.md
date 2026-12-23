@@ -36,7 +36,7 @@ A keyboard-driven terminal email client built in Rust. Reads and sends mail over
 - Real RFC 2177 IDLE push - new mail appears instantly without polling
 - IMAP implicit TLS, STARTTLS, and plain; SMTP with the same three modes
 - Compose, reply, reply-all, and forward with quoted bodies and correct threading headers (`In-Reply-To`, `References`)
-- Full-text search across cached messages via SQLite FTS5, with `after:` / `before:` date filters (local calendar days; also `today`, `yesterday`, `Nd` e.g. `7d`). TUI `/` scopes to the selected folder, or all folders of the selected account; list dates use INTERNALDATE (same as the filters). TUI text match is subject/from/snippet; MCP/FTS can include body.
+- Full-text search across cached messages via SQLite FTS5, with `after:` / `before:` date filters (local calendar days; also `today`, `yesterday`, `Nd` e.g. `7d`). TUI `/` scopes to the selected folder, or all folders of the selected account; list dates use INTERNALDATE (same as the filters). Search covers the subject, sender, recipients and locally stored plain text. TUI search matches word prefixes and loads 500 hits at a time as you scroll. MCP matches whole tokens.
 - Move to folder, delete to Trash, mark as spam (`S`), flag, mark read/unread
 - AI reply drafting in compose (`Ctrl-G`) via a local Claude / Gemini / Codex CLI - generates from the thread, or expands the notes you typed; `Ctrl-T` adds an instruction/context prompt first. Files the model generates (txt/csv/xlsx/pdf/images/zip, ...) are auto-attached to the draft
 

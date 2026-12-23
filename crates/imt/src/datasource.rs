@@ -9,7 +9,7 @@ use imt_core::{
     NewAccountForm,
 };
 
-use imt_store::{Db, DraftRepo};
+use imt_store::{Db, DraftRepo, MessageRepo, SearchRepo};
 use imt_sync::SyncEngine;
 use imt_tui::DataSource;
 use tokio::sync::mpsc;
@@ -80,6 +80,35 @@ impl SyncDataSource {
         }
     }
 
+    /// Execute a short read-only SQLite future synchronously from the TUI thread,
+    /// working safely under multi-thread runtimes, current-thread test runtimes,
+    /// and plain sync threads.
+    fn block_on_db<F, T>(&self, fut: F) -> T
+    where
+        F: std::future::Future<Output = T> + Send,
+        T: Send,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle)
+                if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+            {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            }
+            Ok(_) => std::thread::scope(|s| {
+                s.spawn(|| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("sqlite search runtime")
+                        .block_on(fut)
+                })
+                .join()
+                .expect("sqlite search thread")
+            }),
+            Err(_) => self.rt.block_on(fut),
+        }
+    }
+
     fn enqueue_command(&self, cmd: Command) -> Result<()> {
         let mut q = self.command_queue.lock().unwrap();
         q.push_back(cmd.status_label());
@@ -97,15 +126,18 @@ impl SyncDataSource {
             FolderRole::Inbox => "Inbox",
             _ => "folder",
         };
-        self.snapshot
-            .read(|s| {
-                s.messages_by_folder
-                    .iter()
-                    .find(|(_, msgs)| msgs.iter().any(|m| m.id == message))
-                    .and_then(|(_fid, msgs)| msgs.iter().find(|m| m.id == message).map(|m| m.account_id))
-                    .and_then(|aid| s.folders_by_account.get(&aid))
-                    .and_then(|fs| fs.iter().find(|f| f.role == role).map(|f| f.id))
-            })
+        let loaded = self.snapshot.read(|s| {
+            s.messages_by_folder.values().flatten()
+                .find(|m| m.id == message).map(|m| m.account_id)
+        });
+        let account = match loaded {
+            Some(id) => id,
+            None => self.block_on_db(MessageRepo::new(self.db.pool()).get(message))?.account_id,
+        };
+        self.snapshot.read(|s| {
+            s.folders_by_account.get(&account)?
+                .iter().find(|f| f.role == role).map(|f| f.id)
+        })
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "No {label} folder configured - cannot complete action. Move to a folder instead."
@@ -148,6 +180,16 @@ impl DataSource for SyncDataSource {
         self.snapshot.get_body(message)
     }
 
+    fn search_revision(&self) -> u64 {
+        self.snapshot.read(|s| s.search_revision)
+    }
+
+    fn stored_search_body(&self, message: MessageId) -> Option<MessageBody> {
+        let body = self.block_on_db(MessageRepo::new(self.db.pool()).get(message)).ok()?.body?;
+        self.snapshot.put_body(message, body.clone());
+        Some(body)
+    }
+
     fn request_body(&self, message: MessageId) {
         if self.snapshot.get_body(message).is_some() {
             return;
@@ -186,12 +228,7 @@ impl DataSource for SyncDataSource {
         let _ = self.enqueue_command(Command::SetFlag { message_id: message, flag: Flag::Seen, add: seen });
     }
 
-    fn toggle_flag(&self, message: MessageId) {
-        let was_flagged = self.snapshot.read(|s| {
-            s.messages_by_folder.values().flatten().find(|m| m.id == message)
-                .map(|m| m.flags.contains(&Flag::Flagged)).unwrap_or(false)
-        });
-        let desired = !was_flagged;
+    fn set_flagged(&self, message: MessageId, desired: bool) {
         self.snapshot.set_local_flag(message, &Flag::Flagged, desired);
         let _ = self.enqueue_command(Command::SetFlag { message_id: message, flag: Flag::Flagged, add: desired });
     }
@@ -268,17 +305,37 @@ impl DataSource for SyncDataSource {
     }
 
     fn search(&self, query: &str) -> Vec<MessageId> {
-        let parsed = imt_core::parse_search_query(query);
-        self.snapshot.read(|s| {
-            let mut out = Vec::new();
-            for msgs in s.messages_by_folder.values() {
-                for m in msgs {
-                    if imt_core::matches_message(m, &parsed) {
-                        out.push(m.id);
-                    }
-                }
-            }
-            out
+        let db = self.db.clone();
+        let query = query.to_string();
+        self.block_on_db(async move {
+            SearchRepo::new(db.pool())
+                .query(None, &query, u32::MAX)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("sqlite FTS search failed: {e}");
+                    Vec::new()
+                })
+        })
+    }
+
+    fn search_messages(
+        &self,
+        account: Option<AccountId>,
+        folder: Option<FolderId>,
+        query: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Vec<Message> {
+        let db = self.db.clone();
+        let query = query.to_string();
+        self.block_on_db(async move {
+            SearchRepo::new(db.pool())
+                .query_messages(account, folder, &query, limit, offset)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!("sqlite FTS search_messages failed: {e}");
+                    Vec::new()
+                })
         })
     }
 
@@ -882,3 +939,333 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod e2e_fts_search_tests {
+    use super::*;
+    use crate::snapshot::MESSAGE_PAGE_SIZE;
+    use crate::test_fixtures::{sample_account, sample_folder, sample_message, temp_db};
+    use imt_core::{FolderId, FolderRole, MessageBody, MessageId};
+    use imt_store::{AccountRepo, FolderRepo, MessageRepo};
+    use imt_tui::keymap::{Focus, KeyAction, Mode};
+    use imt_tui::{App, DataSource};
+    use tokio::sync::mpsc;
+
+    struct OldMailSearchFixture {
+        path: std::path::PathBuf,
+        cmd_rx: mpsc::UnboundedReceiver<Command>,
+        data: SyncDataSource,
+        account_id: AccountId,
+        inbox_id: FolderId,
+        sent_id: FolderId,
+        trash_id: FolderId,
+        junk_id: FolderId,
+        old_inbox_id: MessageId,
+        old_sent_id: MessageId,
+    }
+
+    impl Drop for OldMailSearchFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    async fn given_mailbox_with_hits_outside_500_window() -> OldMailSearchFixture {
+        let total_inbox = MESSAGE_PAGE_SIZE + 50;
+        let (path, db) = temp_db("imt-e2e-fts-search").await;
+        let pool = db.pool();
+
+        let account = sample_account();
+        AccountRepo::new(pool).upsert(&account).await.unwrap();
+
+        let inbox = sample_folder(
+            account.id,
+            "INBOX",
+            FolderRole::Inbox,
+            total_inbox + 1,
+            total_inbox,
+            0,
+        );
+        let sent = sample_folder(account.id, "Sent", FolderRole::Sent, 10, 1, 0);
+        FolderRepo::new(pool).upsert(&inbox).await.unwrap();
+        FolderRepo::new(pool).upsert(&sent).await.unwrap();
+        let trash = sample_folder(account.id, "Trash", FolderRole::Trash, 1, 0, 0);
+        let junk = sample_folder(account.id, "Junk", FolderRole::Junk, 1, 0, 0);
+        FolderRepo::new(pool).upsert(&trash).await.unwrap();
+        FolderRepo::new(pool).upsert(&junk).await.unwrap();
+
+        let repo = MessageRepo::new(pool);
+
+        // UID 1 is the oldest message in INBOX (outside the 500 most recent messages).
+        let mut old_inbox = sample_message(account.id, inbox.id, 1, 60);
+        old_inbox.flags.push(Flag::Flagged);
+        old_inbox.headers.subject = "Order from playsklep Oct 2026".into();
+        old_inbox.snippet = "playsklep order confirmation".into();
+        repo.upsert_envelope(&old_inbox).await.unwrap();
+        repo.set_body(
+            old_inbox.id,
+            &MessageBody {
+                text_plain: Some("Thank you for shopping at playsklep!".into()),
+                text_html: None,
+                attachments: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+        for i in 2..=total_inbox {
+            let msg = sample_message(account.id, inbox.id, i, (i as i64) * 60);
+            repo.upsert_envelope(&msg).await.unwrap();
+        }
+
+        // An old message in Sent with a unique token not present in INBOX.
+        let mut old_sent = sample_message(account.id, sent.id, 1, 30);
+        old_sent.headers.subject = "Sent invoice archivekey99".into();
+        old_sent.snippet = "archivekey99 sent copy".into();
+        repo.upsert_envelope(&old_sent).await.unwrap();
+        repo.set_body(
+            old_sent.id,
+            &MessageBody {
+                text_plain: Some("Sent body for archivekey99".into()),
+                text_html: None,
+                attachments: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+        let snapshot = Snapshot::new();
+        snapshot.hydrate_from_db(&db).await.unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let data = SyncDataSource::new(snapshot, db, cmd_tx);
+
+        // Sanity: the 500-message RAM snapshot does not contain old_inbox.
+        let loaded_inbox = data.messages(inbox.id);
+        assert_eq!(loaded_inbox.len(), MESSAGE_PAGE_SIZE as usize);
+        assert!(loaded_inbox.iter().all(|m| m.id != old_inbox.id));
+
+        OldMailSearchFixture {
+            path,
+            cmd_rx,
+            data,
+            account_id: account.id,
+            inbox_id: inbox.id,
+            sent_id: sent.id,
+            trash_id: trash.id,
+            junk_id: junk.id,
+            old_inbox_id: old_inbox.id,
+            old_sent_id: old_sent.id,
+        }
+    }
+
+    fn when_tui_searches(app: &mut App, query: &str) {
+        app.set_search_query(query);
+    }
+
+    fn when_tui_opens_selected_search_hit(app: &mut App) {
+        // First Enter leaves search editing mode (keeps filter); second Enter opens the message.
+        app.dispatch(KeyAction::OpenMessage);
+        app.dispatch(KeyAction::OpenMessage);
+    }
+
+    fn then_reader_shows_message_with_body(app: &App, expected_id: MessageId, expected_text: &str) {
+        assert_eq!(app.focus, Focus::Reader);
+        assert_eq!(app.current_message().map(|m| m.id), Some(expected_id));
+        let body_text = app
+            .current_body
+            .as_ref()
+            .and_then(|b| b.text_plain.as_deref())
+            .unwrap_or("");
+        assert!(
+            body_text.contains(expected_text),
+            "expected body to contain {expected_text:?}, got {body_text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_datasource_search_finds_message_outside_500_snapshot() {
+        // Tests that SyncDataSource::search queries SQLite FTS5 instead of only the 500-message RAM snapshot.
+        // Given: SQLite DB with 550 INBOX messages where UID 1 ("playsklep") is outside the 500-message RAM snapshot
+        let fx = given_mailbox_with_hits_outside_500_window().await;
+
+        // When: searching for "playsklep" via SyncDataSource
+        let ids = fx.data.search("playsklep");
+
+        // Then: the old message outside the 500-message snapshot is returned
+        assert_eq!(ids, vec![fx.old_inbox_id]);
+    }
+
+    #[tokio::test]
+    async fn tui_search_displays_and_opens_hit_outside_500_message_window() {
+        // Tests that TUI `/` search finds, displays, selects, and opens a message older than the 500-message window.
+        // Given: TUI App backed by SyncDataSource with UID 1 ("playsklep") outside the 500-message snapshot
+        let fx = given_mailbox_with_hits_outside_500_window().await;
+        let mut app = App::new(Arc::new(fx.data.clone()));
+
+        // When: user searches for "playsklep" and opens the matching row
+        when_tui_searches(&mut app, "playsklep");
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].id, fx.old_inbox_id);
+        when_tui_opens_selected_search_hit(&mut app);
+
+        // Then: Reader displays the old message and its body
+        then_reader_shows_message_with_body(&app, fx.old_inbox_id, "Thank you for shopping at playsklep!");
+    }
+
+    #[tokio::test]
+    async fn tui_search_respects_folder_vs_account_scope_and_survives_tick() {
+        // Tests that folder-scoped FTS5 search ignores hits in other folders, while account-scoped search shows them, survives tick(), and switches folder on open.
+        // Given: TUI App with an old hit ("archivekey99") only in Sent
+        let fx = given_mailbox_with_hits_outside_500_window().await;
+        let mut app = App::new(Arc::new(fx.data.clone()));
+        assert_eq!(app.current_folder().map(|f| f.id), Some(fx.inbox_id));
+
+        // When: searching for "archivekey99" while scoped to INBOX
+        when_tui_searches(&mut app, "archivekey99");
+
+        // Then: INBOX search returns no hits
+        assert!(app.messages.is_empty());
+
+        // When: clearing search, selecting the account header, searching again, ticking, and opening the hit
+        app.dispatch(KeyAction::BackToList);
+        app.sidebar_on_account = true;
+        app.refresh_messages();
+        when_tui_searches(&mut app, "archivekey99");
+        app.tick();
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.messages[0].id, fx.old_sent_id);
+        when_tui_opens_selected_search_hit(&mut app);
+
+        // Then: sidebar switches to Sent and Reader opens the old Sent message
+        assert!(!app.sidebar_on_account);
+        assert_eq!(app.current_folder().map(|f| f.id), Some(fx.sent_id));
+        then_reader_shows_message_with_body(&app, fx.old_sent_id, "Sent body for archivekey99");
+        assert_eq!(app.current_account().map(|a| a.id), Some(fx.account_id));
+    }
+
+    #[tokio::test]
+    async fn tui_esc_clears_fts_search_and_restores_500_message_window() {
+        // Tests that pressing Esc after an FTS5 search restores the standard 500-message folder list.
+        // Given: TUI displaying a single old FTS5 hit outside the 500-message window
+        let fx = given_mailbox_with_hits_outside_500_window().await;
+        let mut app = App::new(Arc::new(fx.data.clone()));
+        when_tui_searches(&mut app, "playsklep");
+        assert_eq!(app.messages.len(), 1);
+        assert_eq!(app.mode, Mode::Search);
+
+        // When: pressing Esc to clear search
+        app.dispatch(KeyAction::BackToList);
+
+        // Then: search mode closes and the 500-message INBOX window is restored
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.messages.len(), MESSAGE_PAGE_SIZE as usize);
+    }
+
+    fn given_search(fx: &OldMailSearchFixture, query: &str) -> App {
+        let mut app = App::new(Arc::new(fx.data.clone()));
+        when_tui_searches(&mut app, query);
+        app
+    }
+
+    fn when_opening_last_hit(app: &mut App) {
+        app.dispatch(KeyAction::OpenMessage);
+        app.dispatch(KeyAction::Bottom);
+        app.dispatch(KeyAction::Bottom);
+        app.dispatch(KeyAction::OpenMessage);
+    }
+
+    #[tokio::test]
+    async fn last_hit_on_second_page_is_readable() {
+        // Given all 550 messages match by sender, with the oldest outside RAM.
+        let fx = given_mailbox_with_hits_outside_500_window().await;
+        let mut app = given_search(&fx, "alice");
+        assert_eq!(app.messages.len(), 500);
+        // When navigating past the first page and opening the last hit.
+        when_opening_last_hit(&mut app);
+        // Then all hits are reachable once, including the oldest body.
+        assert_eq!(app.search_results.len(), 550);
+        assert_eq!(app.messages.len(), 550);
+        then_reader_shows_message_with_body(&app, fx.old_inbox_id, "shopping");
+    }
+
+    #[tokio::test]
+    async fn body_only_hit_loads_on_selection() {
+        // Given "shopping" occurs only in the stored body outside RAM.
+        let fx = given_mailbox_with_hits_outside_500_window().await;
+        let mut app = given_search(&fx, "shopping");
+        // When the user opens the matching envelope.
+        when_tui_opens_selected_search_hit(&mut app);
+        // Then the reader shows the stored text without an IMAP request.
+        then_reader_shows_message_with_body(&app, fx.old_inbox_id, "shopping");
+        assert_eq!(fx.data.body_fetch_queue.pending(), None);
+    }
+
+    #[tokio::test]
+    async fn uncached_old_hit_requests_body_and_displays_fetch_result() {
+        // Given UID 2 is outside RAM and has no stored body.
+        let fx = given_mailbox_with_hits_outside_500_window().await;
+        let mut app = given_search(&fx, "subject 2");
+        let id = app.messages.last().unwrap().id;
+        assert_eq!(app.messages.last().unwrap().uid.0, 2);
+        // When the user opens that hit and the fetch worker returns its body.
+        when_opening_last_hit(&mut app);
+        assert_eq!(fx.data.body_fetch_queue.pending(), Some(id));
+        fx.data.snapshot.put_body(id, MessageBody {
+            text_plain: Some("Fetched over IMAP".into()),
+            text_html: None,
+            attachments: vec![],
+        });
+        app.tick();
+        // Then the reader updates without reselecting the hit.
+        then_reader_shows_message_with_body(&app, id, "Fetched over IMAP");
+    }
+
+    #[tokio::test]
+    async fn old_hit_can_be_unstarred() {
+        // Given a starred hit absent from the snapshot.
+        let mut fx = given_mailbox_with_hits_outside_500_window().await;
+        let mut app = given_search(&fx, "playsklep");
+        // When the user toggles the star.
+        app.dispatch(KeyAction::ToggleFlag);
+        // Then both the row and queued write clear the flag.
+        assert!(!app.current_message().unwrap().is_flagged());
+        assert!(matches!(fx.cmd_rx.try_recv(), Ok(Command::SetFlag {
+            message_id, flag: Flag::Flagged, add: false
+        }) if message_id == fx.old_inbox_id));
+    }
+
+    #[tokio::test]
+    async fn old_hit_uses_its_accounts_trash_and_junk() {
+        // Given a hit absent from the snapshot and configured special folders.
+        let mut fx = given_mailbox_with_hits_outside_500_window().await;
+        let id = fx.old_inbox_id;
+        // When requesting each action before the worker consumes commands.
+        fx.data.delete_message(id).unwrap();
+        fx.data.mark_as_spam(id).unwrap();
+        // Then the commands target the correct message and folders.
+        assert!(matches!(fx.cmd_rx.try_recv(), Ok(Command::Move {
+            message_id, dest_folder
+        }) if message_id == id && dest_folder == fx.trash_id));
+        assert!(matches!(fx.cmd_rx.try_recv(), Ok(Command::SetFlag {
+            message_id, flag, add: true
+        }) if message_id == id && flag == Flag::spam()));
+        assert!(matches!(fx.cmd_rx.try_recv(), Ok(Command::Move {
+            message_id, dest_folder
+        }) if message_id == id && dest_folder == fx.junk_id));
+    }
+
+    #[tokio::test]
+    async fn removed_hit_disappears_even_when_the_snapshot_window_is_unchanged() {
+        // Given a selected hit outside the loaded window.
+        let fx = given_mailbox_with_hits_outside_500_window().await;
+        let mut app = given_search(&fx, "playsklep");
+        let uid = app.current_message().unwrap().uid;
+        // When the move completes and the source folder publishes the removal.
+        MessageRepo::new(fx.data.db.pool()).delete_by_uid(fx.inbox_id, uid).await.unwrap();
+        let event = imt_core::SyncEvent::MessageRemoved { folder_id: fx.inbox_id, uid };
+        fx.data.snapshot.apply_event(&fx.data.db, &event).await.unwrap();
+        app.tick();
+        // Then the obsolete result and preview are cleared.
+        assert!(app.messages.is_empty());
+        assert!(app.current_body.is_none());
+    }
+}

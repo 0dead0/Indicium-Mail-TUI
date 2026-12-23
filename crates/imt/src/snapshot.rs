@@ -20,6 +20,8 @@ pub const MESSAGE_PAGE_SIZE: u32 = 500;
 pub struct SnapshotInner {
     pub accounts: Vec<Account>,
     pub folders_by_account: HashMap<AccountId, Vec<Folder>>,
+    /// Moves and flag writes can affect search hits outside the loaded window.
+    pub search_revision: u64,
     pub messages_by_folder: HashMap<FolderId, Vec<Message>>,
     /// Per-folder loaded window size (starts at `MESSAGE_PAGE_SIZE`, grows on load-more).
     pub loaded_limits: HashMap<FolderId, u32>,
@@ -369,6 +371,7 @@ impl Snapshot {
                     .list_by_folder(*folder_id, limit, 0)
                     .await?;
                 self.write(|s| {
+                    s.search_revision = s.search_revision.wrapping_add(1);
                     if (msgs.len() as u32) < limit {
                         s.exhausted_folders.insert(*folder_id);
                     }
@@ -378,6 +381,7 @@ impl Snapshot {
             SyncEvent::MessageFlagsChanged { message_id, flags } => {
                 let flags = flags.clone();
                 self.write(|s| {
+                    s.search_revision = s.search_revision.wrapping_add(1);
                     for msgs in s.messages_by_folder.values_mut() {
                         if let Some(m) = msgs.iter_mut().find(|m| m.id == *message_id) {
                             m.flags = flags.clone();

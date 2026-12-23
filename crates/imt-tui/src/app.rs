@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossterm::event::KeyEvent;
 use imt_core::{Account, AccountId, Address, Draft, Folder, FolderId, Message, MessageBody, NewAccountForm, Tls};
@@ -13,6 +14,9 @@ use crate::data::{empty_draft, DataSource};
 use crate::keymap::{map_key, ComposeField, Focus, KeyAction, Mode, OnboardingField};
 use crate::presets::preset_for;
 use crate::quote::{build_forward, build_reply};
+
+const SEARCH_PAGE_SIZE: u32 = 500;
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// Per-account view state in the sidebar.
 #[derive(Debug, Clone)]
@@ -407,6 +411,10 @@ pub struct App {
     pub reader_scroll: u16,
     pub status: String,
     pub search_input: Input,
+    search_revision: u64,
+    search_due: Option<Instant>,
+    search_limit: u32,
+    pub(crate) more_search_hits: bool,
     pub search_results: HashSet<imt_core::MessageId>,
     pub compose: Option<ComposeState>,
     pub last_error: Option<String>,
@@ -766,6 +774,10 @@ impl App {
             reader_scroll: 0,
             status: String::new(),
             search_input: Input::default(),
+            search_revision: 0,
+            search_due: None,
+            search_limit: SEARCH_PAGE_SIZE,
+            more_search_hits: false,
             search_results: HashSet::new(),
             compose: None,
             last_error: None,
@@ -1067,24 +1079,34 @@ impl App {
         self.apply_message_filter();
     }
 
-    /// Apply the active search query to `all_messages` → `messages` (scope = corpus).
+    fn search_page(&mut self, offset: u32, limit: u32) -> Vec<Message> {
+        let account = self.current_account().map(|a| a.id);
+        let folder = if self.sidebar_on_account { None } else { self.current_folder().map(|f| f.id) };
+        let mut hits = self.data.search_messages(
+            account, folder, self.search_input.value(), limit + 1, offset,
+        );
+        self.more_search_hits = hits.len() > limit as usize;
+        hits.truncate(limit as usize);
+        hits
+    }
+
+    /// Search the current scope, retaining the loaded pages on refresh.
     /// Empty query (or only ignored bad tokens) shows the full corpus.
     /// Keeps the previously selected message when it still appears in the filtered list.
     fn apply_message_filter(&mut self) {
+        self.search_due = None;
         let selected_id = self.current_message().map(|m| m.id);
         let prev_idx = self.message_idx;
         let q = self.search_input.value();
         let parsed = imt_core::parse_search_query(q);
         if q.is_empty() || imt_core::is_empty_search(&parsed) {
             self.search_results.clear();
+            self.more_search_hits = false;
+            self.search_limit = SEARCH_PAGE_SIZE;
             self.messages = self.all_messages.clone();
         } else {
-            self.messages = self
-                .all_messages
-                .iter()
-                .filter(|m| imt_core::matches_message(m, &parsed))
-                .cloned()
-                .collect();
+            self.search_revision = self.data.search_revision();
+            self.messages = self.search_page(0, self.search_limit);
             self.search_results = self.messages.iter().map(|m| m.id).collect();
         }
         self.message_idx = selected_id
@@ -1131,6 +1153,13 @@ impl App {
             self.data
                 .message_body(m.id)
                 .or_else(|| m.body.clone())
+                .or_else(|| {
+                    if self.search_results.contains(&m.id) {
+                        self.data.stored_search_body(m.id)
+                    } else {
+                        None
+                    }
+                })
         });
         self.reader_scroll = 0;
         let cur = msg.as_ref().map(|m| m.id);
@@ -1196,6 +1225,9 @@ impl App {
     /// background sync events become visible without manual interaction.
     pub fn tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
+        if self.search_due.is_some_and(|due| Instant::now() >= due) {
+            self.run_search();
+        }
         self.maybe_open_pending_folder();
         self.maybe_request_pending_body();
         self.maybe_rearm_body_fetch();
@@ -1272,10 +1304,14 @@ impl App {
                     .iter()
                     .zip(self.all_messages.iter())
                     .any(|(a, b)| a.flags != b.flags);
-            if len_changed || head_changed || flags_changed {
+            let search_changed = self.message_filter_active()
+                && self.search_revision != self.data.search_revision();
+            if len_changed || head_changed || flags_changed || search_changed {
                 // `apply_message_filter` keeps selection by id (or near prev idx).
                 self.all_messages = new_msgs;
-                self.apply_message_filter();
+                if self.search_due.is_none() {
+                    self.apply_message_filter();
+                }
             }
         }
 
@@ -1374,8 +1410,12 @@ impl App {
                 self.dispatch(action);
                 return;
             }
+            let previous = self.search_input.value().to_owned();
             self.search_input.handle_event(&crossterm::event::Event::Key(key));
-            self.run_search();
+            if previous != self.search_input.value() {
+                self.search_limit = SEARCH_PAGE_SIZE;
+                self.search_due = Some(Instant::now() + SEARCH_DEBOUNCE);
+            }
             return;
         }
         if self.mode == Mode::Settings {
@@ -1498,6 +1538,14 @@ impl App {
         o.last_preset_domain = domain;
     }
 
+    /// Enter search mode with `query` and apply the filter immediately.
+    pub fn set_search_query(&mut self, query: &str) {
+        self.mode = Mode::Search;
+        self.search_limit = SEARCH_PAGE_SIZE;
+        self.search_input = Input::new(query.to_string());
+        self.run_search();
+    }
+
     fn run_search(&mut self) {
         self.apply_message_filter();
         let n = self.messages.len();
@@ -1513,6 +1561,9 @@ impl App {
 
     /// Dispatch a high-level action.
     pub fn dispatch(&mut self, action: KeyAction) {
+        if self.search_due.is_some() && !matches!(action, KeyAction::BackToList) {
+            self.run_search();
+        }
         match action {
             KeyAction::Quit => self.should_quit = true,
             KeyAction::Help => {
@@ -1664,6 +1715,9 @@ impl App {
         if self.mode == Mode::Compose {
             self.handle_compose_mouse(m);
             return;
+        }
+        if self.search_due.is_some() && matches!(m.kind, MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+            self.run_search();
         }
         match m.kind {
             MouseEventKind::ScrollUp => self.scroll_at(m.column, m.row, -3),
@@ -2854,6 +2908,9 @@ impl App {
                 self.message_idx += 1;
                 self.refresh_body();
             }
+            if self.more_search_hits {
+                self.maybe_load_more_messages();
+            }
             return;
         }
         if self.mode == Mode::Thread {
@@ -2993,6 +3050,9 @@ impl App {
                 self.message_idx = new;
                 self.refresh_body();
             }
+            if delta > 0 && self.more_search_hits {
+                self.maybe_load_more_messages();
+            }
             return;
         }
         if self.mode == Mode::Thread {
@@ -3039,12 +3099,21 @@ impl App {
 
     /// When the cursor reaches the last loaded message and the folder has more
     /// messages than currently loaded, ask the data source for the next page.
-    fn maybe_load_more_messages(&self) {
-        if self.sidebar_on_account
-            || self.message_filter_active()
-            || self.messages.is_empty()
-            || self.message_idx + 1 < self.messages.len()
-        {
+    fn maybe_load_more_messages(&mut self) {
+        if self.messages.is_empty() || self.message_idx + 1 < self.messages.len() {
+            return;
+        }
+        if self.more_search_hits {
+            let hits = self.search_page(self.messages.len() as u32, SEARCH_PAGE_SIZE);
+            self.search_limit += SEARCH_PAGE_SIZE;
+            for hit in hits {
+                if self.search_results.insert(hit.id) {
+                    self.messages.push(hit);
+                }
+            }
+            return;
+        }
+        if self.sidebar_on_account || self.message_filter_active() {
             return;
         }
         if let Some(folder) = self.current_folder() {
@@ -3244,8 +3313,16 @@ impl App {
         if let Some(m) = self.current_message() {
             let id = m.id;
             let was_flagged = m.is_flagged();
-            self.data.toggle_flag(id);
-            self.refresh_messages();
+            self.data.set_flagged(id, !was_flagged);
+            if self.message_filter_active() {
+                let flags = &mut self.messages[self.message_idx].flags;
+                flags.retain(|f| *f != imt_core::Flag::Flagged);
+                if !was_flagged {
+                    flags.push(imt_core::Flag::Flagged);
+                }
+            } else {
+                self.refresh_messages();
+            }
             self.set_status(if was_flagged { "Unmarked as important" } else { "★ Marked as important" });
         }
     }
@@ -4404,6 +4481,38 @@ mod search_list_filter_tests {
     }
 
     #[test]
+    fn search_waits_for_typing_to_stop_but_enter_applies_it_immediately() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        // Given a user editing a new filter.
+        let mut a = app();
+        a.dispatch(KeyAction::Search);
+        let before = a.messages.len();
+        // When several keys arrive before the debounce deadline.
+        for c in "zzzzzz".chars() {
+            a.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        // Then Enter flushes the pending filter before opening any stale result.
+        assert_eq!(a.messages.len(), before);
+        a.dispatch(KeyAction::OpenMessage);
+        assert!(a.messages.is_empty());
+        assert!(a.search_due.is_none());
+    }
+
+    #[test]
+    fn search_applies_on_tick_after_typing_stops() {
+        // Given a pending query with an elapsed debounce interval.
+        let mut a = app();
+        a.dispatch(KeyAction::Search);
+        a.search_input = Input::new("zzzzzz".into());
+        a.search_due = Some(Instant::now());
+        // When the UI ticks without further input.
+        a.tick();
+        // Then only matches for the final query remain.
+        assert!(a.messages.is_empty());
+        assert!(a.search_due.is_none());
+    }
+
+    #[test]
     fn search_filters_list_to_matches_only() {
         // Given: a folder with some messages matching a query and some that do not
         let mut a = app();
@@ -4870,19 +4979,18 @@ mod search_list_filter_tests {
 
     #[test]
     fn tick_keeps_nearby_selection_when_filtered_id_vanishes() {
-        // Given: filtered list with selection on the last hit; corpus shrinks so that id is gone
-        let mut a = app();
+        // Given: filtered list with selection on the last hit; that message vanishes from the folder
+        let ds = InMemoryDataSource::sample();
+        let mut a = App::new(Arc::new(ds.clone()));
         activate_search(&mut a, "a");
         assert!(a.messages.len() >= 2);
         a.message_idx = a.messages.len() - 1;
         let prev_idx = a.message_idx;
         let gone_id = a.messages[prev_idx].id;
-        // Drop the selected message from the underlying corpus only.
-        a.all_messages.retain(|m| m.id != gone_id);
-        assert!(!a.all_messages.is_empty());
+        ds.delete_message(gone_id).unwrap();
 
-        // When: filter is re-applied as tick would after a corpus update
-        a.apply_message_filter();
+        // When: tick refreshes from the data source and re-applies the active search filter
+        a.tick();
 
         // Then: selection stays near the previous index (not forced to 0)
         assert_eq!(a.message_idx, prev_idx.min(a.messages.len().saturating_sub(1)));
@@ -5052,9 +5160,9 @@ mod status_tests {
             self.state.lock().unwrap().active_command = Some("updating");
             self.inner.mark_read(message);
         }
-        fn toggle_flag(&self, message: MessageId) {
+        fn set_flagged(&self, message: MessageId, flagged: bool) {
             self.state.lock().unwrap().active_command = Some("updating");
-            self.inner.toggle_flag(message);
+            self.inner.set_flagged(message, flagged);
         }
         fn search(&self, query: &str) -> Vec<MessageId> { self.inner.search(query) }
         fn status(&self) -> String {
