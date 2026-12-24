@@ -35,6 +35,20 @@ impl RenderedBodyCache {
         self.rx = None;
     }
 
+    fn apply_render_result(&mut self, key: (imt_core::MessageId, usize), text: String) -> bool {
+        if self.in_flight == Some(key) {
+            self.in_flight = None;
+            self.rendered = text;
+            self.key = Some(key);
+            #[cfg(test)]
+            {
+                self.html_renders += 1;
+            }
+            return true;
+        }
+        false
+    }
+
     /// Poll a completed background `html2text` render, if any.
     pub fn poll(&mut self) -> bool {
         let Some(rx) = self.rx.as_mut() else {
@@ -43,17 +57,7 @@ impl RenderedBodyCache {
         match rx.try_recv() {
             Ok((key, text)) => {
                 self.rx = None;
-                if self.in_flight == Some(key) {
-                    self.in_flight = None;
-                    self.rendered = text;
-                    self.key = Some(key);
-                    #[cfg(test)]
-                    {
-                        self.html_renders += 1;
-                    }
-                    return true;
-                }
-                false
+                self.apply_render_result(key, text)
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
@@ -73,15 +77,7 @@ impl RenderedBodyCache {
         };
         if let Ok((key, text)) = rx.await {
             self.rx = None;
-            if self.in_flight == Some(key) {
-                self.in_flight = None;
-                self.rendered = text;
-                self.key = Some(key);
-                #[cfg(test)]
-                {
-                    self.html_renders += 1;
-                }
-            }
+            self.apply_render_result(key, text);
         } else {
             self.rx = None;
             self.in_flight = None;

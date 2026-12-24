@@ -181,7 +181,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
             let has_attach = app.message_has_attachments(m);
             let subject_raw = sanitize_single_line(&m.headers.subject);
             let subject_raw = match app.list_folder_label(m.folder_id) {
-                Some(folder) => format!("[{}] {subject_raw}", sanitize_single_line(&folder)),
+                Some(folder) => format!("[{}] {subject_raw}", sanitize_single_line(folder)),
                 None => subject_raw,
             };
             let subject = if has_attach {

@@ -5435,15 +5435,18 @@ mod preview_debounce_tests {
     use crate::data::InMemoryDataSource;
     use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use imt_core::{Account, AccountId, Draft, Folder, FolderId, Message, MessageBody, MessageId};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     /// Spy wrapper around `InMemoryDataSource` that records `thread_count`,
-    /// `thread`, and `stored_search_body` calls.
+    /// `thread`, `stored_search_body`, and `messages` calls.
     #[derive(Clone)]
     struct SpyDataSource {
         inner: InMemoryDataSource,
         thread_calls: Arc<Mutex<Vec<MessageId>>>,
         stored_search_body_calls: Arc<Mutex<Vec<MessageId>>>,
+        messages_calls: Arc<AtomicUsize>,
+        snapshot_rev: Arc<AtomicU64>,
     }
 
     impl SpyDataSource {
@@ -5452,6 +5455,8 @@ mod preview_debounce_tests {
                 inner: InMemoryDataSource::sample(),
                 thread_calls: Arc::new(Mutex::new(Vec::new())),
                 stored_search_body_calls: Arc::new(Mutex::new(Vec::new())),
+                messages_calls: Arc::new(AtomicUsize::new(0)),
+                snapshot_rev: Arc::new(AtomicU64::new(0)),
             }
         }
 
@@ -5462,12 +5467,26 @@ mod preview_debounce_tests {
         fn take_stored_search_body_calls(&self) -> Vec<MessageId> {
             std::mem::take(&mut *self.stored_search_body_calls.lock().unwrap())
         }
+
+        fn take_messages_calls(&self) -> usize {
+            self.messages_calls.swap(0, Ordering::SeqCst)
+        }
+
+        fn set_snapshot_revision(&self, rev: u64) {
+            self.snapshot_rev.store(rev, Ordering::SeqCst);
+        }
     }
 
     impl DataSource for SpyDataSource {
         fn accounts(&self) -> Vec<Account> { self.inner.accounts() }
         fn folders(&self, account: AccountId) -> Vec<Folder> { self.inner.folders(account) }
-        fn messages(&self, folder: FolderId) -> Vec<Message> { self.inner.messages(folder) }
+        fn messages(&self, folder: FolderId) -> Vec<Message> {
+            self.messages_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.messages(folder)
+        }
+        fn snapshot_revision(&self) -> u64 {
+            self.snapshot_rev.load(Ordering::SeqCst)
+        }
         fn message_body(&self, message: MessageId) -> Option<MessageBody> {
             self.inner.message_body(message)
         }
@@ -5591,5 +5610,30 @@ mod preview_debounce_tests {
         when_user_clicks_list_row(&mut app, 1);
         assert_eq!(app.message_idx, 1);
         then_preview_settled_on_current_message(&app, &ds);
+    }
+
+    #[test]
+    fn tick_skips_data_polling_when_snapshot_revision_is_unchanged() {
+        // Verifies that App::tick() does not re-clone folder messages on idle ticks when
+        // snapshot_revision() is non-zero and unchanged, and polls again once it bumps.
+        // Given: an app backed by a revision-tracking DataSource at revision 1
+        let (mut app, ds) = given_app_on_message_list();
+        ds.set_snapshot_revision(1);
+        app.tick();
+        let _ = ds.take_messages_calls();
+
+        // When: idle ticks fire without any snapshot revision change
+        app.tick();
+        app.tick();
+
+        // Then: messages() was not polled
+        assert_eq!(ds.take_messages_calls(), 0);
+
+        // When: snapshot revision advances and tick fires
+        ds.set_snapshot_revision(2);
+        app.tick();
+
+        // Then: messages() is polled once
+        assert!(ds.take_messages_calls() >= 1);
     }
 }

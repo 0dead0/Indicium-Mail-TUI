@@ -28,8 +28,15 @@ fn build_timestamp() -> String {
 
 fn main() {
     println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=../imt/src");
     println!("cargo:rerun-if-changed=../../.git/HEAD");
     println!("cargo:rerun-if-changed=../../.git/index");
+    println!("cargo:rerun-if-changed=../../.git/packed-refs");
+    if let Ok(head) = std::fs::read_to_string("../../.git/HEAD") {
+        if let Some(ref_path) = head.trim().strip_prefix("ref: ") {
+            println!("cargo:rerun-if-changed=../../.git/{ref_path}");
+        }
+    }
 
     let mut commit = git_output(&["rev-parse", "--short", "HEAD"])
         .unwrap_or_else(|| "unknown".to_string());

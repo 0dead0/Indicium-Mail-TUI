@@ -85,30 +85,33 @@ impl Snapshot {
 
     /// Read with a closure.
     pub fn read<R>(&self, f: impl FnOnce(&SnapshotInner) -> R) -> R {
-        f(&*self.inner.read().unwrap())
+        f(&self.inner.read().unwrap())
     }
 
-    /// Write with a closure.
+    /// Write with a closure and bump the structural data revision.
     pub fn write<R>(&self, f: impl FnOnce(&mut SnapshotInner) -> R) -> R {
         let mut guard = self.inner.write().unwrap();
-        let res = f(&mut *guard);
+        let res = f(&mut guard);
         guard.revision = guard.revision.wrapping_add(1).max(1);
         res
     }
 
-    /// Set the status line text.
+    /// Set the status line text (ephemeral; does not bump structural `revision`).
     pub fn set_status(&self, text: impl Into<String>) {
-        self.write(|s| s.status = text.into());
+        self.inner.write().unwrap().status = text.into();
     }
 
-    /// Queue a toast notification (errors, new mail, etc).
+    /// Queue a toast notification (ephemeral; does not bump structural `revision`).
     pub fn push_notification(&self, text: impl Into<String>) {
-        self.write(|s| s.notifications.push_back(text.into()));
+        self.inner.write().unwrap().notifications.push_back(text.into());
     }
 
-    /// Drain the next pending notification, if any.
+    /// Drain the next pending notification, if any (fast-paths empty queue under read lock).
     pub fn pop_notification(&self) -> Option<String> {
-        self.write(|s| s.notifications.pop_front())
+        if self.inner.read().unwrap().notifications.is_empty() {
+            return None;
+        }
+        self.inner.write().unwrap().notifications.pop_front()
     }
 
     /// Current loaded message window for `folder_id` (at least `MESSAGE_PAGE_SIZE`).
@@ -788,5 +791,25 @@ mod tests {
         assert_eq!(snapshot_uids(&snapshot, folder.id), vec![6, 5, 4, 3, 2, 1]);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ephemeral_status_and_notification_ops_do_not_bump_revision() {
+        // Verifies that idle pop_notification/set_status/push_notification calls do not
+        // bump SnapshotInner::revision, preserving App::tick()'s revision guard.
+        // Given: a snapshot after one structural write
+        let snapshot = Snapshot::new();
+        snapshot.write(|s| s.search_revision = 1);
+        let initial_rev = snapshot.read(|s| s.revision);
+        assert!(initial_rev > 0);
+
+        // When: status and notification operations run (including empty pop_notification)
+        assert_eq!(snapshot.pop_notification(), None);
+        snapshot.set_status("idle");
+        snapshot.push_notification("hi");
+        assert_eq!(snapshot.pop_notification().as_deref(), Some("hi"));
+
+        // Then: structural revision is unchanged
+        assert_eq!(snapshot.read(|s| s.revision), initial_rev);
     }
 }
