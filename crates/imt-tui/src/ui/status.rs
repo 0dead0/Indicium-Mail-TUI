@@ -8,6 +8,7 @@ use ratatui::Frame;
 use crate::app::App;
 use crate::keymap::Mode;
 use crate::theme;
+use crate::ui::sanitize_single_line;
 
 /// Render the status bar.
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
@@ -29,11 +30,11 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     };
     let hints = match app.mode {
         Mode::Normal if app.message_filter_active() => {
-            let q = app.search_input.value();
+            let q = sanitize_single_line(app.search_input.value());
             let q = if q.chars().count() > 24 {
                 format!("{}…", q.chars().take(23).collect::<String>())
             } else {
-                q.to_string()
+                q
             };
             format!(
                 "[filter: {q}]  [Esc] clear  [/] refine  │  [↑↓] move  [Enter] open  [?] help  [q] quit"
@@ -54,12 +55,13 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         Mode::HtmlViewer => "[↑↓] scroll  [o / Esc] close".to_string(),
         Mode::Thread => "[↑↓] select message  [PgUp/PgDn] scroll  [a] attachments  [Esc] close".to_string(),
     };
+    let backend_status = sanitize_single_line(&app.backend_status);
     let (sync_text, sync_style) = if app.is_busy() {
-        (format!(" {} {} ", app.spinner_frame(), app.backend_status), theme::accent())
-    } else if app.backend_status.is_empty() {
+        (format!(" {} {} ", app.spinner_frame(), backend_status), theme::accent())
+    } else if backend_status.is_empty() {
         (" ready ".to_string(), theme::success())
     } else {
-        (format!(" {} ", app.backend_status), theme::success())
+        (format!(" {} ", backend_status), theme::success())
     };
     let line = Line::from(vec![
         Span::styled(format!(" {} ", mode), theme::accent()),

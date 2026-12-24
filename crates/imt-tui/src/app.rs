@@ -1184,7 +1184,7 @@ impl App {
     /// and that selection has no cache.
     fn reschedule_body_fetch(&mut self) {
         let want = self.body_fetch_target();
-        self.body_fetch.schedule(want, self.ticks);
+        self.body_fetch.schedule(want, Instant::now());
     }
 
     /// Message id that should get an IMAP body fetch, if any.
@@ -1205,32 +1205,49 @@ impl App {
         None
     }
 
+    /// Earliest wall-clock deadline among active debounced timers (search / body fetch).
+    pub fn next_deadline(&self) -> Option<Instant> {
+        match (self.search_due, self.body_fetch.next_deadline()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Fire any debounced timers whose deadline has elapsed.
+    pub fn poll_deadlines(&mut self) {
+        self.poll_deadlines_at(Instant::now());
+    }
+
+    fn poll_deadlines_at(&mut self, now: Instant) {
+        if self.search_due.is_some_and(|due| now >= due) {
+            self.run_search();
+        }
+        self.maybe_request_pending_body_at(now);
+        self.maybe_rearm_body_fetch_at(now);
+    }
+
     /// Fire a pending body fetch once the debounce pause has elapsed.
-    fn maybe_request_pending_body(&mut self) {
+    fn maybe_request_pending_body_at(&mut self, now: Instant) {
         let target = self.body_fetch_target();
-        if let Some(id) = self.body_fetch.take_due(target, self.ticks) {
+        if let Some(id) = self.body_fetch.take_due(target, now) {
             self.data.request_body(id);
             self.sync_backend_status();
         }
     }
 
     /// After a fetch cleared without a body, schedule another attempt (capped).
-    fn maybe_rearm_body_fetch(&mut self) {
+    fn maybe_rearm_body_fetch_at(&mut self, now: Instant) {
         let target = self.body_fetch_target();
         let in_flight = target.is_some_and(|id| self.data.is_body_fetch_in_flight(id));
-        self.body_fetch.rearm_if_needed(target, in_flight, self.ticks);
+        self.body_fetch.rearm_if_needed(target, in_flight, now);
     }
 
     /// Periodic tick (every 250ms). Pulls fresh state from the data source so
     /// background sync events become visible without manual interaction.
     pub fn tick(&mut self) {
         self.ticks = self.ticks.wrapping_add(1);
-        if self.search_due.is_some_and(|due| Instant::now() >= due) {
-            self.run_search();
-        }
+        self.poll_deadlines();
         self.maybe_open_pending_folder();
-        self.maybe_request_pending_body();
-        self.maybe_rearm_body_fetch();
         self.sync_backend_status();
         self.poll_ai_reply();
         // Drain one notification per tick and surface it as a toast.
@@ -1327,7 +1344,7 @@ impl App {
                 }
             }
         }
-        self.maybe_request_pending_body();
+        self.maybe_request_pending_body_at(Instant::now());
     }
 
     /// Handle a raw key event.
@@ -3961,7 +3978,7 @@ mod auto_refresh_current_folder_tests {
 #[cfg(test)]
 mod body_fetch_hygiene_tests {
     use super::*;
-    use crate::body_fetch::{BODY_FETCH_DEBOUNCE_TICKS, BODY_FETCH_RETRY_TICKS};
+    use crate::body_fetch::{BODY_FETCH_DEBOUNCE, BODY_FETCH_RETRY_DELAY};
     use crate::data::InMemoryDataSource;
     use crate::keymap::{Focus, KeyAction};
     use std::sync::Arc;
@@ -3974,9 +3991,7 @@ mod body_fetch_hygiene_tests {
     }
 
     fn await_body_fetch_debounce(a: &mut App) {
-        for _ in 0..=BODY_FETCH_DEBOUNCE_TICKS {
-            a.tick();
-        }
+        a.poll_deadlines_at(Instant::now() + BODY_FETCH_DEBOUNCE);
     }
 
     #[test]
@@ -4030,6 +4045,9 @@ mod body_fetch_hygiene_tests {
         a.dispatch(KeyAction::Down);
         a.dispatch(KeyAction::Down);
         let final_id = a.current_message().expect("selected").id;
+        assert!(a.next_deadline().is_some(), "debounce deadline should be exposed to event loop");
+        a.poll_deadlines_at(Instant::now() + BODY_FETCH_DEBOUNCE - Duration::from_millis(50));
+        assert!(ds.take_body_requests().is_empty(), "must not fire before 350ms");
         await_body_fetch_debounce(&mut a);
 
         // Then: only the final message gets a body fetch request
@@ -4089,9 +4107,7 @@ mod body_fetch_hygiene_tests {
     }
 
     fn await_body_fetch_retry(a: &mut App) {
-        for _ in 0..=BODY_FETCH_RETRY_TICKS {
-            a.tick();
-        }
+        a.poll_deadlines_at(Instant::now() + BODY_FETCH_DEBOUNCE + BODY_FETCH_RETRY_DELAY);
     }
 
     #[test]

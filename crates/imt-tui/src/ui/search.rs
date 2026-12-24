@@ -7,12 +7,13 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::theme;
+use crate::ui::sanitize_single_line;
 
 /// Render the search bar over the status row.
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let line = Line::from(vec![
         Span::styled(" / ", theme::accent()),
-        Span::styled(app.search_input.value().to_string(), theme::normal()),
+        Span::styled(sanitize_single_line(app.search_input.value()), theme::normal()),
         Span::styled(format!("  ({}{} matches)", app.messages.len(), if app.more_search_hits { "+" } else { "" }), theme::muted()),
         Span::styled("  Enter: keep filter  Esc: clear", theme::muted()),
     ]);

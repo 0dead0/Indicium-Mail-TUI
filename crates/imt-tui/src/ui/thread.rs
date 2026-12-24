@@ -9,6 +9,7 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::theme;
+use crate::ui::sanitize_single_line;
 
 fn centered_pct(area: Rect, pw: u16, ph: u16) -> Rect {
     let mh = (area.height as u32 * (100 - ph as u32) / 200) as u16;
@@ -56,12 +57,13 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             let unread = if m.is_unread() { "●" } else { " " };
             let flag = if m.is_flagged() { "★" } else { " " };
             let clip = if app.message_has_attachments(m) { "📎" } else { "  " };
-            let from = m
-                .headers
-                .from
-                .first()
-                .map(|a| a.format())
-                .unwrap_or_default();
+            let from = sanitize_single_line(
+                &m.headers
+                    .from
+                    .first()
+                    .map(|a| a.format())
+                    .unwrap_or_default(),
+            );
             let date = m.headers.date.format("%Y-%m-%d %H:%M").to_string();
             ListItem::new(Line::from(vec![
                 Span::styled(format!(" {}{} ", unread, flag), theme::accent()),
@@ -91,7 +93,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
             let subj = if m.headers.subject.is_empty() {
                 "(no subject)".to_string()
             } else {
-                m.headers.subject.clone()
+                sanitize_single_line(&m.headers.subject)
             };
             // Cache only — body fetch is scheduled by App on selection change.
             let full = app.data.message_body(m.id).or_else(|| m.body.clone());
@@ -105,7 +107,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
                     let names: Vec<String> = b
                         .attachments
                         .iter()
-                        .map(|a| a.filename.clone())
+                        .map(|a| sanitize_single_line(&a.filename))
                         .collect();
                     format!("📎 {} attachment(s): {}\n\n", names.len(), names.join(", "))
                 }

@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::App;
 use crate::keymap::Focus;
 use crate::theme;
+use crate::ui::sanitize_single_line;
 
 /// Format a date relative to now: today => HH:MM, this week => weekday, else Mon DD.
 pub fn format_date(date: DateTime<Utc>) -> String {
@@ -79,7 +80,7 @@ pub(crate) fn format_list_title(
 /// Render the message list pane.
 pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.focus == Focus::MessageList;
-    let title = app.list_pane_title();
+    let title = sanitize_single_line(&app.list_pane_title());
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -126,11 +127,11 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
                 .first()
                 .map(|a| a.name.clone().unwrap_or_else(|| a.email.clone()))
                 .unwrap_or_default();
-            let from = truncate_to(&from, 18);
+            let from = truncate_to(&sanitize_single_line(&from), 18);
             let has_attach = app.message_has_attachments(m);
-            let subject_raw = m.headers.subject.clone();
+            let subject_raw = sanitize_single_line(&m.headers.subject);
             let subject_raw = match app.list_folder_label(m.folder_id) {
-                Some(folder) => format!("[{folder}] {subject_raw}"),
+                Some(folder) => format!("[{}] {subject_raw}", sanitize_single_line(&folder)),
                 None => subject_raw,
             };
             let subject = if has_attach {
@@ -150,10 +151,11 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
                 theme::muted()
             };
 
-            let subject_cell = if show_snippet && !m.snippet.is_empty() {
+            let snippet = sanitize_single_line(&m.snippet);
+            let subject_cell = if show_snippet && !snippet.is_empty() {
                 Cell::from(Text::from(vec![
                     Line::from(Span::styled(subject, row_style)),
-                    Line::from(Span::styled(m.snippet.clone(), theme::muted())),
+                    Line::from(Span::styled(snippet, theme::muted())),
                 ]))
             } else {
                 Cell::from(Line::from(vec![Span::styled(subject, row_style)]))
@@ -189,4 +191,35 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     state.select(Some(app.message_idx));
     f.render_stateful_widget(table, area, &mut state);
     app.list_offset = state.offset();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::InMemoryDataSource;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::sync::Arc;
+
+    #[test]
+    fn render_sanitizes_control_chars_in_message_fields() {
+        // Given: a message list containing CRLF and control chars in subject, sender, and snippet
+        let mut app = App::new(Arc::new(InMemoryDataSource::sample()));
+        app.settings.show_snippet = true;
+        let msg = &mut app.messages[0];
+        msg.headers.subject = "Przypomnienie:\r\nWkrótce wygaśnie".to_string();
+        msg.headers.from[0].name = Some("Nadawca\t\x1bTest".to_string());
+        msg.snippet = "Linia 1\r\nLinia 2".to_string();
+        let backend = TestBackend::new(90, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // When: rendering the message list pane
+        terminal.draw(|f| render(f, f.area(), &mut app)).unwrap();
+
+        // Then: no buffer cell contains control characters and folded subject stays on one line
+        let buf = terminal.backend().buffer();
+        let all_text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(!all_text.chars().any(char::is_control), "buffer contained control chars");
+        assert!(all_text.contains("Przypomnienie: Wkrótce"), "expected flattened subject");
+    }
 }

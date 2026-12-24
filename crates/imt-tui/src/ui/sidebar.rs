@@ -9,6 +9,7 @@ use ratatui::Frame;
 use crate::app::App;
 use crate::keymap::Focus;
 use crate::theme;
+use crate::ui::sanitize_single_line;
 
 /// Flat visible-row index for the current sidebar cursor (account header or folder).
 pub(crate) fn selected_row(app: &App) -> Option<usize> {
@@ -45,8 +46,8 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         let arrow = if av.expanded { "v" } else { ">" };
         let acc_line = Line::from(vec![
             Span::styled(format!(" {} ", arrow), theme::muted()),
-            Span::styled(av.account.display_name.clone(), theme::accent()),
-            Span::styled(format!("  {}", av.account.address.email), theme::muted()),
+            Span::styled(sanitize_single_line(&av.account.display_name), theme::accent()),
+            Span::styled(format!("  {}", sanitize_single_line(&av.account.address.email)), theme::muted()),
         ]);
         items.push(ListItem::new(acc_line));
 
@@ -68,7 +69,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
                 } else {
                     theme::normal()
                 };
-                spans.push(Span::styled(folder.name.clone(), label_style));
+                spans.push(Span::styled(sanitize_single_line(&folder.name), label_style));
                 if unread > 0 {
                     spans.push(Span::raw(" "));
                     spans.push(Span::styled(format!("({})", unread), theme::accent()));

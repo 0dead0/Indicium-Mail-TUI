@@ -9,13 +9,14 @@ use ratatui::Frame;
 use crate::app::App;
 use crate::keymap::Focus;
 use crate::theme;
+use crate::ui::sanitize_single_line;
 
 /// Render the reader pane.
 pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let focused = app.focus == Focus::Reader;
     let title = app
         .current_message()
-        .map(|m| format!(" {} ", m.headers.subject))
+        .map(|m| format!(" {} ", sanitize_single_line(&m.headers.subject)))
         .unwrap_or_else(|| " (no message) ".to_string());
 
     let block = Block::default()
@@ -103,17 +104,19 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
 
             let lines: Vec<Line> = body.attachments.iter().map(|a| {
                 let size_str = format_size(a.size);
+                let filename = sanitize_single_line(&a.filename);
+                let mime_type = sanitize_single_line(&a.mime_type);
                 Line::from(vec![
                     Span::styled("  ", theme::normal()),
                     Span::styled("", theme::accent()),
                     Span::styled(
-                        if a.filename.is_empty() { format!("  {} ({})", a.mime_type, size_str) }
-                        else { format!("  {} ", a.filename) },
+                        if filename.is_empty() { format!("  {} ({})", mime_type, size_str) }
+                        else { format!("  {} ", filename) },
                         theme::normal(),
                     ),
                     Span::styled(
-                        if a.filename.is_empty() { String::new() }
-                        else { format!(" {}  {}", size_str, a.mime_type) },
+                        if filename.is_empty() { String::new() }
+                        else { format!(" {}  {}", size_str, mime_type) },
                         theme::muted(),
                     ),
                 ])
@@ -127,7 +130,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
 fn header_line<'a>(label: &'a str, value: &str) -> Line<'a> {
     Line::from(vec![
         Span::styled(format!("{label:<9}"), theme::header_label()),
-        Span::styled(value.to_string(), theme::normal()),
+        Span::styled(sanitize_single_line(value), theme::normal()),
     ])
 }
 

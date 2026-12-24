@@ -82,6 +82,8 @@ pub async fn run_with<D: DataSource + 'static>(
     while !app.should_quit {
         terminal.draw(|f| ui::draw(f, &mut app))?;
 
+        let next_deadline = app.next_deadline().map(tokio::time::Instant::from_std);
+
         tokio::select! {
             maybe_event = events.next() => {
                 match maybe_event {
@@ -100,6 +102,15 @@ pub async fn run_with<D: DataSource + 'static>(
             }
             _ = tick.tick() => {
                 app.tick();
+            }
+            _ = async {
+                if let Some(deadline) = next_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                app.poll_deadlines();
             }
         }
     }

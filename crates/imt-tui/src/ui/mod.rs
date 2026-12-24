@@ -43,12 +43,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     sidebar::render(f, chunks.sidebar, app);
     list::render(f, chunks.list, app);
     reader::render(f, chunks.reader, app);
-    status::render(f, chunks.status, app);
-    // Dropdown floats over the body when a menu is open.
-    menubar::render_dropdown(f, chunks.menu_bar, app);
     if app.mode == Mode::Search {
         search::render(f, chunks.status, app);
+    } else {
+        status::render(f, chunks.status, app);
     }
+    // Dropdown floats over the body when a menu is open.
+    menubar::render_dropdown(f, chunks.menu_bar, app);
     if app.mode == Mode::Compose {
         compose::render(f, f.area(), app);
     }
@@ -86,4 +87,80 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     // Toast always renders last so it floats above all other content.
     toast::render(f, f.area(), app);
+}
+
+/// Sanitize text destined for a single-line UI field so control characters
+/// (such as CR/LF from folded email headers) cannot corrupt terminal layout.
+pub(crate) fn sanitize_single_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' | '\t' | '\u{0085}' | '\u{2028}' | '\u{2029}' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::InMemoryDataSource;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::sync::Arc;
+
+    fn sample_app_in_mode(mode: Mode) -> App {
+        let mut app = App::new(Arc::new(InMemoryDataSource::sample()));
+        app.mode = mode;
+        app
+    }
+
+    fn render_bottom_row(app: &mut App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let y = height - 1;
+        (0..width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn sanitize_single_line_replaces_breaks_and_strips_controls() {
+        // Given: a single-line field containing CRLF, LF, CR, tab, and control characters
+        let raw = "Hello\r\nWkrótce\nTwoja\t\x1b[31msubskrypcja\r\x00!";
+
+        // When: sanitizing the text for single-line rendering
+        let cleaned = sanitize_single_line(raw);
+
+        // Then: line breaks and tabs become spaces and other control characters are removed
+        assert_eq!(cleaned, "Hello Wkrótce Twoja [31msubskrypcja !");
+        assert!(!cleaned.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn search_mode_renders_only_search_bar_on_bottom_row() {
+        // Given: an app in Search mode with a short query
+        let mut app = sample_app_in_mode(Mode::Search);
+        app.backend_status = "idle".to_string();
+
+        // When: drawing the full UI frame
+        let bottom = render_bottom_row(&mut app, 120, 24);
+
+        // Then: the bottom row shows only the search bar without trailing status bar text
+        assert!(bottom.contains("Esc: clear"), "expected search bar text, got: {bottom:?}");
+        assert!(!bottom.contains("[Esc] clear"), "status bar leaked into search bar: {bottom:?}");
+        assert!(!bottom.contains("SEARCH"), "status mode leaked into search bar: {bottom:?}");
+        assert!(!bottom.contains("idle"), "backend status leaked into search bar: {bottom:?}");
+    }
 }

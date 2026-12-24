@@ -9,6 +9,7 @@ use ratatui::Frame;
 use crate::app::{App, AttachmentViewMode};
 use crate::attachments;
 use crate::theme;
+use crate::ui::sanitize_single_line;
 
 fn centered_pct(area: Rect, pw: u16, ph: u16) -> Rect {
     let mh = (area.height as u32 * (100 - ph as u32) / 200) as u16;
@@ -46,7 +47,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
 fn render_image(f: &mut Frame, area: Rect, filename: &str, image: &image::DynamicImage) {
     let block = Block::default()
         .title(Span::styled(
-            format!("  {}  ", filename),
+            format!("  {}  ", sanitize_single_line(filename)),
             theme::accent().add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
@@ -98,12 +99,13 @@ fn render_list(f: &mut Frame, area: Rect, app: &App, selected: usize) {
             attachments::AttachmentKind::Other => "[bin]",
         };
         let size_str = format_size(att.size);
-        let name = if att.filename.is_empty() { att.mime_type.clone() } else { att.filename.clone() };
+        let mime_type = sanitize_single_line(&att.mime_type);
+        let name = if att.filename.is_empty() { mime_type.clone() } else { sanitize_single_line(&att.filename) };
         let action = if !has_data { " (no data)" } else if viewable { " [Enter] view" } else { " [s] save" };
         let line = Line::from(vec![
             Span::styled(format!(" {} ", icon), if viewable { theme::accent() } else { theme::muted() }),
             Span::styled(name, if viewable { theme::normal() } else { theme::muted() }),
-            Span::styled(format!("  {}  {}", size_str, att.mime_type), theme::muted()),
+            Span::styled(format!("  {}  {}", size_str, mime_type), theme::muted()),
             Span::styled(action, theme::muted().add_modifier(Modifier::ITALIC)),
         ]);
         ListItem::new(line)
@@ -127,7 +129,7 @@ fn render_list(f: &mut Frame, area: Rect, app: &App, selected: usize) {
 fn render_content(f: &mut Frame, area: Rect, filename: &str, content: &str, scroll: u16) {
     let block = Block::default()
         .title(Span::styled(
-            format!("  {}  ", filename),
+            format!("  {}  ", sanitize_single_line(filename)),
             theme::accent().add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
