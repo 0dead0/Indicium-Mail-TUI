@@ -207,11 +207,19 @@ impl DataSource for SyncDataSource {
 
     fn thread(&self, message: MessageId) -> Vec<Message> {
         // Gather messages across all loaded folders so replies in Sent (etc.)
-        // group with the original.
-        let all: Vec<Message> = self
-            .snapshot
-            .read(|s| s.messages_by_folder.values().flatten().cloned().collect());
-        imt_tui::thread::collect_thread(&all, message)
+        // group with the original, cloning only the matching conversation.
+        self.snapshot.read(|s| {
+            imt_tui::thread::collect_thread_refs(s.messages_by_folder.values().flatten(), message)
+                .into_iter()
+                .cloned()
+                .collect()
+        })
+    }
+
+    fn thread_count(&self, message: MessageId) -> usize {
+        self.snapshot.read(|s| {
+            imt_tui::thread::count_thread(s.messages_by_folder.values().flatten(), message)
+        })
     }
 
     fn save_draft(&self, draft: &Draft) -> Result<()> {

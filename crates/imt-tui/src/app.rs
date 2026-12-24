@@ -17,6 +17,7 @@ use crate::quote::{build_forward, build_reply};
 
 const SEARCH_PAGE_SIZE: u32 = 500;
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(80);
 
 /// Per-account view state in the sidebar.
 #[derive(Debug, Clone)]
@@ -408,11 +409,17 @@ pub struct App {
     /// First visible account/folder row index in the sidebar (Ratatui list offset).
     pub sidebar_offset: usize,
     pub current_body: Option<MessageBody>,
+    /// Message id that `current_body` corresponds to (may lag behind `current_message()`
+    /// while a list-scroll preview debounce is pending).
+    pub current_body_id: Option<imt_core::MessageId>,
+    /// Cached `html2text` output keyed by `(MessageId, wrap_width)`.
+    pub(crate) rendered_body_cache: crate::ui::reader::RenderedBodyCache,
     pub reader_scroll: u16,
     pub status: String,
     pub search_input: Input,
     search_revision: u64,
     search_due: Option<Instant>,
+    preview_due: Option<Instant>,
     search_limit: u32,
     pub(crate) more_search_hits: bool,
     pub search_results: HashSet<imt_core::MessageId>,
@@ -771,11 +778,14 @@ impl App {
             list_offset: 0,
             sidebar_offset: 0,
             current_body: None,
+            current_body_id: None,
+            rendered_body_cache: crate::ui::reader::RenderedBodyCache::default(),
             reader_scroll: 0,
             status: String::new(),
             search_input: Input::default(),
             search_revision: 0,
             search_due: None,
+            preview_due: None,
             search_limit: SEARCH_PAGE_SIZE,
             more_search_hits: false,
             search_results: HashSet::new(),
@@ -1147,8 +1157,27 @@ impl App {
         }
     }
 
+    /// Schedule a debounced reader preview refresh after list navigation.
+    fn schedule_preview(&mut self) {
+        self.preview_due = Some(Instant::now() + PREVIEW_DEBOUNCE);
+        self.reader_scroll = 0;
+        self.current_thread_count = 0;
+        self.reschedule_body_fetch();
+    }
+
+    /// Immediately apply any pending debounced reader preview before actions that
+    /// depend on `current_body`.
+    fn flush_pending_preview(&mut self) {
+        if self.preview_due.take().is_some() {
+            self.refresh_body();
+        }
+    }
+
     fn refresh_body(&mut self) {
+        self.preview_due = None;
         let msg = self.current_message().cloned();
+        let cur = msg.as_ref().map(|m| m.id);
+        self.current_body_id = cur;
         self.current_body = msg.as_ref().and_then(|m| {
             self.data
                 .message_body(m.id)
@@ -1161,9 +1190,9 @@ impl App {
                     }
                 })
         });
+        self.rendered_body_cache.invalidate();
         self.reader_scroll = 0;
-        let cur = msg.as_ref().map(|m| m.id);
-        self.current_thread_count = cur.map(|id| self.data.thread(id).len()).unwrap_or(0);
+        self.current_thread_count = cur.map(|id| self.data.thread_count(id)).unwrap_or(0);
         self.reschedule_body_fetch();
     }
 
@@ -1205,12 +1234,16 @@ impl App {
         None
     }
 
-    /// Earliest wall-clock deadline among active debounced timers (search / body fetch).
+    /// Earliest wall-clock deadline among active debounced timers (search / preview / body fetch).
     pub fn next_deadline(&self) -> Option<Instant> {
-        match (self.search_due, self.body_fetch.next_deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        [
+            self.search_due,
+            self.preview_due,
+            self.body_fetch.next_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Fire any debounced timers whose deadline has elapsed.
@@ -1218,9 +1251,13 @@ impl App {
         self.poll_deadlines_at(Instant::now());
     }
 
-    fn poll_deadlines_at(&mut self, now: Instant) {
+    pub(crate) fn poll_deadlines_at(&mut self, now: Instant) {
         if self.search_due.is_some_and(|due| now >= due) {
             self.run_search();
+        }
+        if self.preview_due.is_some_and(|due| now >= due) {
+            self.preview_due = None;
+            self.refresh_body();
         }
         self.maybe_request_pending_body_at(now);
         self.maybe_rearm_body_fetch_at(now);
@@ -1332,14 +1369,16 @@ impl App {
             }
         }
 
-        if self.current_body.is_none() {
+        if self.preview_due.is_none() && self.current_body.is_none() {
             if let Some(m) = self.current_message() {
                 if let Some(body) = self
                     .data
                     .message_body(m.id)
                     .or_else(|| m.body.clone())
                 {
+                    self.current_body_id = Some(m.id);
                     self.current_body = Some(body);
+                    self.rendered_body_cache.invalidate();
                     self.body_fetch.clear();
                 }
             }
@@ -1911,7 +1950,7 @@ impl App {
                 .clamp(0, self.messages.len().saturating_sub(1) as i32) as usize;
             if new != self.message_idx {
                 self.message_idx = new;
-                self.refresh_body();
+                self.schedule_preview();
             }
             if delta > 0 {
                 self.maybe_load_more_messages();
@@ -2535,6 +2574,9 @@ impl App {
     }
 
     fn open_attachment_viewer(&mut self) {
+        if self.mode != Mode::Thread {
+            self.flush_pending_preview();
+        }
         // In the conversation view, view the selected thread message's
         // attachments; otherwise the message open in the reader.
         let (attachments, return_mode) = if self.mode == Mode::Thread {
@@ -2710,6 +2752,7 @@ impl App {
     }
 
     fn open_html_viewer(&mut self) {
+        self.flush_pending_preview();
         let html = match self.current_body.as_ref().and_then(|b| b.text_html.clone()) {
             Some(h) => h,
             None => {
@@ -2846,6 +2889,7 @@ impl App {
             }
             Focus::MessageList => {
                 self.focus = Focus::Reader;
+                self.flush_pending_preview();
                 self.reschedule_body_fetch();
             }
             Focus::Reader => {}
@@ -2856,7 +2900,7 @@ impl App {
         if self.mode == Mode::Search {
             if self.message_idx > 0 {
                 self.message_idx -= 1;
-                self.refresh_body();
+                self.schedule_preview();
             }
             return;
         }
@@ -2910,7 +2954,7 @@ impl App {
             Focus::MessageList => {
                 if self.message_idx > 0 {
                     self.message_idx -= 1;
-                    self.refresh_body();
+                    self.schedule_preview();
                 }
             }
             Focus::Reader => {
@@ -2923,7 +2967,7 @@ impl App {
         if self.mode == Mode::Search {
             if self.message_idx + 1 < self.messages.len() {
                 self.message_idx += 1;
-                self.refresh_body();
+                self.schedule_preview();
             }
             if self.more_search_hits {
                 self.maybe_load_more_messages();
@@ -2982,7 +3026,7 @@ impl App {
             Focus::MessageList => {
                 if self.message_idx + 1 < self.messages.len() {
                     self.message_idx += 1;
-                    self.refresh_body();
+                    self.schedule_preview();
                 }
                 self.maybe_load_more_messages();
             }
@@ -3065,7 +3109,7 @@ impl App {
                 .clamp(0, self.messages.len().saturating_sub(1) as i32) as usize;
             if new != self.message_idx {
                 self.message_idx = new;
-                self.refresh_body();
+                self.schedule_preview();
             }
             if delta > 0 && self.more_search_hits {
                 self.maybe_load_more_messages();
@@ -3085,8 +3129,10 @@ impl App {
         match self.focus {
             Focus::MessageList => {
                 let new = (self.message_idx as i32 + delta).clamp(0, self.messages.len().saturating_sub(1) as i32) as usize;
-                self.message_idx = new;
-                self.refresh_body();
+                if new != self.message_idx {
+                    self.message_idx = new;
+                    self.schedule_preview();
+                }
                 if delta > 0 {
                     self.maybe_load_more_messages();
                 }
@@ -3367,6 +3413,7 @@ impl App {
     }
 
     fn start_reply(&mut self, all: bool) {
+        self.flush_pending_preview();
         let acc = match self.current_account() {
             Some(a) => a.clone(),
             None => {
@@ -3387,6 +3434,7 @@ impl App {
     }
 
     fn start_forward(&mut self) {
+        self.flush_pending_preview();
         let acc = match self.current_account() {
             Some(a) => a.clone(),
             None => {
@@ -5358,5 +5406,170 @@ mod status_tests {
         let idle_bar = when_status_bar_renders(&app);
         then_rendered_bar_contains(&idle_bar, " idle ");
         then_rendered_bar_excludes_spinner(&idle_bar, &app);
+    }
+}
+
+#[cfg(test)]
+mod preview_debounce_tests {
+    use super::*;
+    use crate::data::InMemoryDataSource;
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use imt_core::{Account, AccountId, Draft, Folder, FolderId, Message, MessageBody, MessageId};
+    use std::sync::{Arc, Mutex};
+
+    /// Spy wrapper around `InMemoryDataSource` that records `thread_count`,
+    /// `thread`, and `stored_search_body` calls.
+    #[derive(Clone)]
+    struct SpyDataSource {
+        inner: InMemoryDataSource,
+        thread_calls: Arc<Mutex<Vec<MessageId>>>,
+        stored_search_body_calls: Arc<Mutex<Vec<MessageId>>>,
+    }
+
+    impl SpyDataSource {
+        fn sample() -> Self {
+            Self {
+                inner: InMemoryDataSource::sample(),
+                thread_calls: Arc::new(Mutex::new(Vec::new())),
+                stored_search_body_calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn take_thread_calls(&self) -> Vec<MessageId> {
+            std::mem::take(&mut *self.thread_calls.lock().unwrap())
+        }
+
+        fn take_stored_search_body_calls(&self) -> Vec<MessageId> {
+            std::mem::take(&mut *self.stored_search_body_calls.lock().unwrap())
+        }
+    }
+
+    impl DataSource for SpyDataSource {
+        fn accounts(&self) -> Vec<Account> { self.inner.accounts() }
+        fn folders(&self, account: AccountId) -> Vec<Folder> { self.inner.folders(account) }
+        fn messages(&self, folder: FolderId) -> Vec<Message> { self.inner.messages(folder) }
+        fn message_body(&self, message: MessageId) -> Option<MessageBody> {
+            self.inner.message_body(message)
+        }
+        fn stored_search_body(&self, message: MessageId) -> Option<MessageBody> {
+            self.stored_search_body_calls.lock().unwrap().push(message);
+            self.inner.message_body(message)
+        }
+        fn request_body(&self, message: MessageId) { self.inner.request_body(message) }
+        fn thread(&self, message: MessageId) -> Vec<Message> {
+            self.thread_calls.lock().unwrap().push(message);
+            self.inner.thread(message)
+        }
+        fn thread_count(&self, message: MessageId) -> usize {
+            self.thread_calls.lock().unwrap().push(message);
+            self.inner.thread_count(message)
+        }
+        fn save_draft(&self, draft: &Draft) -> anyhow::Result<()> { self.inner.save_draft(draft) }
+        fn send(&self, draft: &Draft) -> anyhow::Result<()> { self.inner.send(draft) }
+        fn mark_read(&self, message: MessageId) { self.inner.mark_read(message) }
+        fn set_flagged(&self, message: MessageId, flagged: bool) {
+            self.inner.set_flagged(message, flagged)
+        }
+        fn search(&self, query: &str) -> Vec<MessageId> { self.inner.search(query) }
+    }
+
+    fn given_app_on_message_list() -> (App, SpyDataSource) {
+        let ds = SpyDataSource::sample();
+        let mut app = App::new(Arc::new(ds.clone()));
+        app.focus = Focus::MessageList;
+        app.ui_list = ratatui::layout::Rect::new(20, 1, 50, 20);
+        app.ui_reader = ratatui::layout::Rect::new(70, 1, 50, 20);
+        let _ = ds.take_thread_calls();
+        let _ = ds.take_stored_search_body_calls();
+        (app, ds)
+    }
+
+    fn when_user_navigates_rapidly(app: &mut App, actions: &[KeyAction]) {
+        for &action in actions {
+            app.dispatch(action);
+        }
+    }
+
+    fn when_preview_deadline_elapses(app: &mut App) {
+        let deadline = app.next_deadline().expect("expected a pending preview deadline");
+        app.poll_deadlines_at(deadline);
+    }
+
+    fn when_user_scrolls_list_wheel(app: &mut App, down: bool) {
+        let kind = if down { MouseEventKind::ScrollDown } else { MouseEventKind::ScrollUp };
+        app.handle_mouse(MouseEvent {
+            kind,
+            column: app.ui_list.x + 2,
+            row: app.ui_list.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn when_user_clicks_list_row(app: &mut App, row_index: usize) {
+        // Row 0 in ui_list sits 1 row below top border.
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app.ui_list.x + 2,
+            row: app.ui_list.y + 1 + row_index as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn then_preview_is_pending_for_index(app: &App, ds: &SpyDataSource, expected_idx: usize, previous_id: MessageId) {
+        assert_eq!(app.message_idx, expected_idx);
+        assert!(app.next_deadline().is_some(), "expected pending preview deadline");
+        assert!(ds.take_thread_calls().is_empty(), "rapid navigation must not query thread synchronously");
+        assert!(ds.take_stored_search_body_calls().is_empty(), "rapid navigation must not query SQLite synchronously");
+        assert_eq!(app.current_body_id, Some(previous_id), "preview body should not swap mid-scroll");
+    }
+
+    fn then_preview_settled_on_current_message(app: &App, ds: &SpyDataSource) {
+        let current_id = app.current_message().expect("selected message").id;
+        assert!(app.next_deadline().is_none(), "deadline should clear after preview settles");
+        assert_eq!(app.current_body_id, Some(current_id));
+        assert!(app.current_body.is_some());
+        assert_eq!(ds.take_thread_calls(), vec![current_id]);
+    }
+
+    #[test]
+    fn rapid_list_navigation_debounces_preview_until_deadline_elapses() {
+        // Verifies that Down/Up/PageDown/PageUp move message_idx immediately without running
+        // refresh_body synchronously, and load the final preview once the deadline elapses.
+        let (mut app, ds) = given_app_on_message_list();
+        let initial_id = app.messages[0].id;
+
+        when_user_navigates_rapidly(&mut app, &[KeyAction::Down, KeyAction::Down, KeyAction::PageDown, KeyAction::Up]);
+        let expected_idx = app.message_idx;
+        assert!(expected_idx > 0);
+        then_preview_is_pending_for_index(&app, &ds, expected_idx, initial_id);
+
+        when_preview_deadline_elapses(&mut app);
+        then_preview_settled_on_current_message(&app, &ds);
+    }
+
+    #[test]
+    fn explicit_open_refreshes_preview_immediately_without_waiting_for_debounce() {
+        // Verifies that pressing Enter (OpenMessage) after scrolling refreshes the reader
+        // preview immediately without waiting for the debounce deadline.
+        let (mut app, ds) = given_app_on_message_list();
+        when_user_navigates_rapidly(&mut app, &[KeyAction::Down, KeyAction::Down]);
+
+        app.dispatch(KeyAction::OpenMessage);
+        then_preview_settled_on_current_message(&app, &ds);
+    }
+
+    #[test]
+    fn mouse_wheel_on_list_debounces_preview_and_click_opens_immediately() {
+        // Verifies that mouse wheel scrolling on the message list debounces preview updates,
+        // while clicking a row opens and refreshes the preview immediately.
+        let (mut app, ds) = given_app_on_message_list();
+        let initial_id = app.messages[0].id;
+
+        when_user_scrolls_list_wheel(&mut app, true);
+        then_preview_is_pending_for_index(&app, &ds, 3, initial_id);
+
+        when_user_clicks_list_row(&mut app, 1);
+        assert_eq!(app.message_idx, 1);
+        then_preview_settled_on_current_message(&app, &ds);
     }
 }

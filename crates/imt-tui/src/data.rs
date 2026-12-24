@@ -40,6 +40,11 @@ pub trait DataSource: Send + Sync {
         let _ = message;
         Vec::new()
     }
+    /// Number of messages in the same conversation as `message`.
+    /// Defaults to `self.thread(message).len()`.
+    fn thread_count(&self, message: MessageId) -> usize {
+        self.thread(message).len()
+    }
     /// Persist a draft.
     fn save_draft(&self, draft: &Draft) -> anyhow::Result<()>;
     /// Send a draft via the corresponding account.
@@ -420,9 +425,15 @@ impl DataSource for InMemoryDataSource {
 
     fn thread(&self, message: MessageId) -> Vec<Message> {
         let store = self.inner.lock().unwrap();
-        let all: Vec<Message> = store.messages.values().flatten().cloned().collect();
-        drop(store);
-        crate::thread::collect_thread(&all, message)
+        crate::thread::collect_thread_refs(store.messages.values().flatten(), message)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    fn thread_count(&self, message: MessageId) -> usize {
+        let store = self.inner.lock().unwrap();
+        crate::thread::count_thread(store.messages.values().flatten(), message)
     }
 
     fn save_draft(&self, draft: &Draft) -> anyhow::Result<()> {
