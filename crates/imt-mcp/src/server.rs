@@ -96,6 +96,7 @@ async fn dispatch_tool(
         "list_folders" => tools::folders::list_folders(ctx, args).await,
         "list_messages" => tools::messages::list_messages(ctx, args).await,
         "read_message" => tools::messages::read_message(ctx, args).await,
+        "download_attachment" => tools::messages::download_attachment(ctx, args).await,
         "search" => tools::search::search(ctx, args).await,
         "send" => tools::compose::send(ctx, args).await,
         "reply" => tools::compose::reply(ctx, args).await,

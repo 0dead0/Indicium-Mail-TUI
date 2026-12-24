@@ -60,13 +60,39 @@ pub fn all_tools() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "read_message",
-            "description": "Fetch and return the full body of a message, fetching from IMAP if not yet cached locally.",
+            "description": "Fetch and return the full body and attachment metadata of a message, fetching from IMAP if not yet cached locally.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "message_id": {
                         "type": "string",
                         "description": "The UUID of the message to read."
+                    }
+                },
+                "required": ["message_id"]
+            }
+        }),
+        serde_json::json!({
+            "name": "download_attachment",
+            "description": "Download an email attachment by index or part_id (from read_message). Pass save_path to save to a local file or directory. When save_path is omitted, small UTF-8 text attachments (<= 256 KB) are returned inline, while binary or larger attachments are written to a temp file and returned via saved_path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "message_id": {
+                        "type": "string",
+                        "description": "The UUID of the message containing the attachment."
+                    },
+                    "attachment_index": {
+                        "type": "integer",
+                        "description": "0-based index of the attachment from read_message (provide attachment_index or part_id)."
+                    },
+                    "part_id": {
+                        "type": "string",
+                        "description": "MIME part_id of the attachment from read_message (provide attachment_index or part_id)."
+                    },
+                    "save_path": {
+                        "type": "string",
+                        "description": "Optional local file path (or existing directory) to save the attachment to."
                     }
                 },
                 "required": ["message_id"]

@@ -520,10 +520,15 @@ fn parse_full_body(bytes: &[u8]) -> Result<MessageBody> {
 
     let mut attachments = Vec::new();
     for (idx, part) in parsed.parts.iter().enumerate() {
-        let is_attachment = matches!(
-            part.body,
-            PartType::Binary(_) | PartType::InlineBinary(_)
-        );
+        let is_explicit_attachment = part
+            .content_disposition()
+            .is_some_and(|cd| cd.ctype().eq_ignore_ascii_case("attachment"))
+            || part.attachment_name().is_some();
+        let is_attachment = match &part.body {
+            PartType::Binary(_) | PartType::InlineBinary(_) => true,
+            PartType::Text(_) | PartType::Html(_) => is_explicit_attachment,
+            _ => false,
+        };
         if !is_attachment {
             continue;
         }
@@ -541,6 +546,8 @@ fn parse_full_body(bytes: &[u8]) -> Result<MessageBody> {
         let raw_bytes: &[u8] = match &part.body {
             PartType::Binary(b) => b.as_ref(),
             PartType::InlineBinary(b) => b.as_ref(),
+            PartType::Text(t) => t.as_bytes(),
+            PartType::Html(h) => h.as_bytes(),
             _ => &[],
         };
         let size = raw_bytes.len() as u64;
@@ -1158,6 +1165,48 @@ mod attach_detect_tests {
         assert!(!header_has_attachments(alt));
         let none = b"Subject: x\r\n\r\n";
         assert!(!header_has_attachments(none));
+    }
+
+    #[test]
+    fn parse_full_body_extracts_text_csv_attachment_and_preserves_plain_body() {
+        // Verifies that text/* attachment parts are extracted into MessageBody.attachments with temp bytes.
+        let raw = given_multipart_email_with_csv_attachment();
+        let body = super::parse_full_body(raw).expect("parse_full_body");
+        then_csv_attachment_is_extracted(&body, "a,b\n1,2");
+    }
+
+    fn given_multipart_email_with_csv_attachment() -> &'static [u8] {
+        concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@example.com\r\n",
+            "Subject: Data\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"b1\"\r\n",
+            "\r\n",
+            "--b1\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "\r\n",
+            "Hello body\r\n",
+            "--b1\r\n",
+            "Content-Type: text/csv; name=\"report.csv\"\r\n",
+            "Content-Disposition: attachment; filename=\"report.csv\"\r\n",
+            "\r\n",
+            "a,b\n1,2\n",
+            "--b1--\r\n",
+        )
+        .as_bytes()
+    }
+
+    fn then_csv_attachment_is_extracted(body: &imt_core::MessageBody, expected: &str) {
+        assert_eq!(body.text_plain.as_deref().map(str::trim), Some("Hello body"));
+        assert_eq!(body.attachments.len(), 1);
+        let att = &body.attachments[0];
+        assert_eq!(att.filename, "report.csv");
+        assert_eq!(att.mime_type, "text/csv");
+        let path = att.temp_path.as_ref().expect("temp_path written");
+        let saved = std::fs::read_to_string(path).expect("read temp attachment");
+        assert_eq!(saved, expected);
+        let _ = std::fs::remove_file(path);
     }
 }
 

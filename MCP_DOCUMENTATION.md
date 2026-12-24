@@ -112,16 +112,36 @@ List messages in a folder.
 ---
 
 ### `read_message`
-Fetch the full body of a message. Automatically downloads from IMAP if not yet cached.
+Fetch the full body and attachment metadata of a message. Automatically downloads from IMAP if not yet cached.
 
 **Parameters:**
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `message_id` | string (UUID) | yes | Message ID from `list_messages` |
 
-**Returns:** JSON object with `id`, `subject`, `from`, `to`, `cc`, `date`, `flags`, `body_text`, `body_html`, `snippet`.
+**Returns:** JSON object with `id`, `subject`, `from`, `to`, `cc`, `date`, `flags`, `body_text`, `body_html`, `snippet`, and `attachments` (array of objects with `index`, `part_id`, `filename`, `content_type`, `size`, `inline`, `content_id`).
 
 **Errors:** if the IMAP body fetch returns no content (server unavailable, message moved, transient failure), the tool returns `body fetch returned no content` rather than empty `body_text`/`body_html`.
+
+---
+
+### `download_attachment`
+Download an attachment from a message by `attachment_index` or `part_id` (as returned by `read_message`). Fetches the message body from IMAP to decode the attachment bytes.
+
+**Parameters:**
+| Name | Type | Required | Description |
+|---|---|---|---|
+| `message_id` | string (UUID) | yes | Message ID from `list_messages` / `read_message` |
+| `attachment_index` | integer | no* | 0-based index from `read_message`'s `attachments` array |
+| `part_id` | string | no* | MIME `part_id` from `read_message`'s `attachments` array |
+| `save_path` | string | no | Local file path (or existing directory) to save the attachment to |
+
+*\*At least one of `attachment_index` or `part_id` is required.*
+
+**Returns:** JSON object with `message_id`, `index`, `part_id`, `filename`, `content_type`, `size`, plus:
+- When `save_path` is provided: `saved_path` (if `save_path` is an existing directory, the file is written inside it using a sanitized filename).
+- When `save_path` is omitted and the attachment is small UTF-8 text (<= 256 KB): `encoding: "utf-8"` and `content`.
+- When `save_path` is omitted and the attachment is binary, non-UTF-8, or > 256 KB: `saved_path` (temp file path) and `inline_omitted_reason` instead of inlining raw bytes.
 
 ---
 
