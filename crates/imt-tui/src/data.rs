@@ -18,10 +18,25 @@ pub trait DataSource: Send + Sync {
     fn folders(&self, account: AccountId) -> Vec<Folder>;
     /// Messages in a folder (envelopes).
     fn messages(&self, folder: FolderId) -> Vec<Message>;
+    /// Number of unread messages currently loaded for `folder`, or `None` when
+    /// no messages are loaded in memory for that folder.
+    fn folder_unread_count(&self, folder: FolderId) -> Option<u32> {
+        let msgs = self.messages(folder);
+        if msgs.is_empty() {
+            None
+        } else {
+            Some(msgs.iter().filter(|m| m.is_unread()).count() as u32)
+        }
+    }
     /// Cached full body for a message, if already loaded. Does not trigger a network fetch.
     fn message_body(&self, message: MessageId) -> Option<MessageBody>;
     /// Changes to hits that may be outside the visible folder window.
     fn search_revision(&self) -> u64 {
+        0
+    }
+    /// Monotonic revision of in-memory snapshot state (accounts, folders, messages, flags).
+    /// Returns 0 when the data source does not track revisions (always poll on tick).
+    fn snapshot_revision(&self) -> u64 {
         0
     }
     /// Read a selected search hit from local storage on a cache miss.

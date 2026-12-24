@@ -12,10 +12,16 @@ use crate::theme;
 use crate::ui::sanitize_single_line;
 
 /// Cached rendered HTML body keyed by `(MessageId, wrap_width)`.
+///
+/// Inside a Tokio runtime, `html2text` runs on a blocking worker thread so large
+/// HTML emails never stall the TUI event loop. Outside a runtime (e.g. sync unit
+/// tests), rendering runs inline.
 #[derive(Debug, Default)]
 pub struct RenderedBodyCache {
     key: Option<(imt_core::MessageId, usize)>,
     rendered: String,
+    in_flight: Option<(imt_core::MessageId, usize)>,
+    rx: Option<tokio::sync::oneshot::Receiver<((imt_core::MessageId, usize), String)>>,
     #[cfg(test)]
     pub(crate) html_renders: usize,
 }
@@ -25,19 +31,91 @@ impl RenderedBodyCache {
     pub fn invalidate(&mut self) {
         self.key = None;
         self.rendered.clear();
+        self.in_flight = None;
+        self.rx = None;
+    }
+
+    /// Poll a completed background `html2text` render, if any.
+    pub fn poll(&mut self) -> bool {
+        let Some(rx) = self.rx.as_mut() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((key, text)) => {
+                self.rx = None;
+                if self.in_flight == Some(key) {
+                    self.in_flight = None;
+                    self.rendered = text;
+                    self.key = Some(key);
+                    #[cfg(test)]
+                    {
+                        self.html_renders += 1;
+                    }
+                    return true;
+                }
+                false
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => false,
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                self.rx = None;
+                self.in_flight = None;
+                false
+            }
+        }
+    }
+
+    /// Await completion of an in-flight background HTML render, if any.
+    /// Resolves only when a render is running; stays pending otherwise.
+    pub async fn wait_ready(&mut self) {
+        let Some(rx) = self.rx.as_mut() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        if let Ok((key, text)) = rx.await {
+            self.rx = None;
+            if self.in_flight == Some(key) {
+                self.in_flight = None;
+                self.rendered = text;
+                self.key = Some(key);
+                #[cfg(test)]
+                {
+                    self.html_renders += 1;
+                }
+            }
+        } else {
+            self.rx = None;
+            self.in_flight = None;
+        }
     }
 
     fn get_or_render_html(&mut self, msg_id: imt_core::MessageId, html: &str, width: usize) -> &str {
+        self.poll();
         let w = width.max(20);
         let key = (msg_id, w);
-        if self.key != Some(key) {
-            self.rendered =
-                html2text::from_read(html.as_bytes(), w).unwrap_or_else(|_| html.to_string());
-            self.key = Some(key);
-            #[cfg(test)]
-            {
-                self.html_renders += 1;
-            }
+        if self.key == Some(key) {
+            return self.rendered.as_str();
+        }
+        if self.in_flight == Some(key) {
+            return "(loading...)";
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let html_owned = html.to_string();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.in_flight = Some(key);
+            self.rx = Some(rx);
+            handle.spawn_blocking(move || {
+                let rendered = html2text::from_read(html_owned.as_bytes(), w)
+                    .unwrap_or(html_owned);
+                let _ = tx.send((key, rendered));
+            });
+            return "(loading...)";
+        }
+        self.rendered =
+            html2text::from_read(html.as_bytes(), w).unwrap_or_else(|_| html.to_string());
+        self.key = Some(key);
+        #[cfg(test)]
+        {
+            self.html_renders += 1;
         }
         self.rendered.as_str()
     }
@@ -46,8 +124,18 @@ impl RenderedBodyCache {
 /// Render the reader pane.
 pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     let focused = app.focus == Focus::Reader;
-    let title = app
-        .current_message()
+    // While list navigation preview is debounced, keep showing the previously
+    // settled message so the reader pane does not flash "(loading...)" and
+    // ratatui diffs 0 bytes for the right pane during rapid scrolling.
+    let display_msg = if app.has_pending_preview() {
+        app.current_body_id
+            .and_then(|id| app.messages.iter().find(|m| m.id == id))
+            .or_else(|| app.current_message())
+    } else {
+        app.current_message()
+    };
+
+    let title = display_msg
         .map(|m| format!(" {} ", sanitize_single_line(&m.headers.subject)))
         .unwrap_or_else(|| " (no message) ".to_string());
 
@@ -60,7 +148,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let (msg_id, from_str, to_str, cc_str, subject, date_str) = match app.current_message() {
+    let (msg_id, from_str, to_str, cc_str, subject, date_str) = match display_msg {
         Some(msg) => (
             msg.id,
             msg.headers.from.iter().map(|a| a.format()).collect::<Vec<_>>().join(", "),
@@ -302,17 +390,20 @@ mod tests {
     }
 
     #[test]
-    fn pending_preview_does_not_parse_html_while_scrolling() {
+    fn pending_preview_keeps_previous_message_and_does_not_parse_html_while_scrolling() {
         // Verifies that while a debounced list-scroll preview is pending, reader::render
-        // shows a placeholder without executing html2text or showing stale body text.
+        // keeps showing the previously settled message without flashing "(loading...)"
+        // or executing html2text for intermediate messages.
         let ds = InMemoryDataSource::sample();
         let mut app = App::new(Arc::new(ds));
         app.focus = Focus::MessageList;
+        let initial_subject = app.messages[0].headers.subject.clone();
         let html_idx = app
             .messages
             .iter()
             .position(|m| m.body.as_ref().is_some_and(|b| b.text_plain.is_none() && b.text_html.is_some()))
             .expect("sample data includes an HTML-only message");
+        assert!(html_idx > 0, "expected HTML message after initial row");
 
         // When: user scrolls rapidly onto the HTML message without waiting for debounce
         for _ in 0..html_idx {
@@ -320,8 +411,29 @@ mod tests {
         }
         let frame = when_reader_renders(&mut app, 80, 24);
 
-        // Then: html2text was not run and reader shows loading placeholder
+        // Then: html2text was not run and reader keeps the previous preview without flashing loading
         then_html_render_count_is(&app, 0);
-        assert!(frame.contains("(loading...)"));
+        assert!(frame.contains(&initial_subject));
+        assert!(!frame.contains("(loading...)"));
+    }
+
+    #[tokio::test]
+    async fn html_body_renders_on_background_thread_inside_tokio_runtime() {
+        // Verifies that inside a Tokio runtime, html2text runs asynchronously on a
+        // blocking worker thread and updates the cache once ready.
+        let (mut app, _) = given_app_on_html_message();
+
+        // When: rendering once inside Tokio runtime
+        let first = when_reader_renders(&mut app, 80, 24);
+        assert!(first.contains("(loading...)"));
+        then_html_render_count_is(&app, 0);
+
+        // When: awaiting the background render and drawing again
+        app.rendered_body_cache.wait_ready().await;
+        let second = when_reader_renders(&mut app, 80, 24);
+
+        // Then: rendered HTML appears and cache records one render
+        assert!(second.contains("New brand"));
+        then_html_render_count_is(&app, 1);
     }
 }

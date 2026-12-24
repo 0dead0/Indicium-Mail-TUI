@@ -418,6 +418,7 @@ pub struct App {
     pub status: String,
     pub search_input: Input,
     search_revision: u64,
+    last_snapshot_revision: Option<u64>,
     search_due: Option<Instant>,
     preview_due: Option<Instant>,
     search_limit: u32,
@@ -784,6 +785,7 @@ impl App {
             status: String::new(),
             search_input: Input::default(),
             search_revision: 0,
+            last_snapshot_revision: None,
             search_due: None,
             preview_due: None,
             search_limit: SEARCH_PAGE_SIZE,
@@ -1157,11 +1159,19 @@ impl App {
         }
     }
 
+    /// True while a debounced list-scroll preview refresh is still pending.
+    pub fn has_pending_preview(&self) -> bool {
+        self.preview_due.is_some()
+    }
+
+    /// Await completion of any in-flight background HTML body render.
+    pub async fn wait_for_html_render(&mut self) {
+        self.rendered_body_cache.wait_ready().await;
+    }
+
     /// Schedule a debounced reader preview refresh after list navigation.
     fn schedule_preview(&mut self) {
         self.preview_due = Some(Instant::now() + PREVIEW_DEBOUNCE);
-        self.reader_scroll = 0;
-        self.current_thread_count = 0;
         self.reschedule_body_fetch();
     }
 
@@ -1310,61 +1320,68 @@ impl App {
                 }
             }
         }
-        let new_accounts = self.data.accounts();
-        let accounts_changed = new_accounts.len() != self.accounts.len()
-            || new_accounts
-                .iter()
-                .zip(self.accounts.iter())
-                .any(|(a, av)| a.id != av.account.id);
-        if accounts_changed {
-            let prev_expanded: std::collections::HashMap<imt_core::AccountId, bool> = self
-                .accounts
-                .iter()
-                .map(|av| (av.account.id, av.expanded))
-                .collect();
-            self.accounts = new_accounts
-                .into_iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    let folders = self.data.folders(a.id);
-                    let expanded = prev_expanded.get(&a.id).copied().unwrap_or(i == 0);
-                    AccountView { account: a, folders, expanded }
-                })
-                .collect();
-        } else {
-            for av in self.accounts.iter_mut() {
-                av.folders = self.data.folders(av.account.id);
+        let snap_rev = self.data.snapshot_revision();
+        let snapshot_changed = snap_rev == 0 || self.last_snapshot_revision != Some(snap_rev);
+        if snapshot_changed {
+            if snap_rev != 0 {
+                self.last_snapshot_revision = Some(snap_rev);
             }
-        }
-
-        if self.sidebar_account_idx >= self.accounts.len() {
-            self.sidebar_account_idx = self.accounts.len().saturating_sub(1);
-        }
-        if let Some(a) = self.accounts.get(self.sidebar_account_idx) {
-            if self.sidebar_folder_idx >= a.folders.len() {
-                self.sidebar_folder_idx = a.folders.len().saturating_sub(1);
-            }
-        }
-        self.clamp_sidebar_offset();
-
-        {
-            let new_msgs = self.scoped_messages();
-            let len_changed = new_msgs.len() != self.all_messages.len();
-            let head_changed = !len_changed
-                && new_msgs.first().map(|m| m.id) != self.all_messages.first().map(|m| m.id);
-            let flags_changed = !len_changed
-                && !head_changed
-                && new_msgs
+            let new_accounts = self.data.accounts();
+            let accounts_changed = new_accounts.len() != self.accounts.len()
+                || new_accounts
                     .iter()
-                    .zip(self.all_messages.iter())
-                    .any(|(a, b)| a.flags != b.flags);
-            let search_changed = self.message_filter_active()
-                && self.search_revision != self.data.search_revision();
-            if len_changed || head_changed || flags_changed || search_changed {
-                // `apply_message_filter` keeps selection by id (or near prev idx).
-                self.all_messages = new_msgs;
-                if self.search_due.is_none() {
-                    self.apply_message_filter();
+                    .zip(self.accounts.iter())
+                    .any(|(a, av)| a.id != av.account.id);
+            if accounts_changed {
+                let prev_expanded: std::collections::HashMap<imt_core::AccountId, bool> = self
+                    .accounts
+                    .iter()
+                    .map(|av| (av.account.id, av.expanded))
+                    .collect();
+                self.accounts = new_accounts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        let folders = self.data.folders(a.id);
+                        let expanded = prev_expanded.get(&a.id).copied().unwrap_or(i == 0);
+                        AccountView { account: a, folders, expanded }
+                    })
+                    .collect();
+            } else {
+                for av in self.accounts.iter_mut() {
+                    av.folders = self.data.folders(av.account.id);
+                }
+            }
+
+            if self.sidebar_account_idx >= self.accounts.len() {
+                self.sidebar_account_idx = self.accounts.len().saturating_sub(1);
+            }
+            if let Some(a) = self.accounts.get(self.sidebar_account_idx) {
+                if self.sidebar_folder_idx >= a.folders.len() {
+                    self.sidebar_folder_idx = a.folders.len().saturating_sub(1);
+                }
+            }
+            self.clamp_sidebar_offset();
+
+            {
+                let new_msgs = self.scoped_messages();
+                let len_changed = new_msgs.len() != self.all_messages.len();
+                let head_changed = !len_changed
+                    && new_msgs.first().map(|m| m.id) != self.all_messages.first().map(|m| m.id);
+                let flags_changed = !len_changed
+                    && !head_changed
+                    && new_msgs
+                        .iter()
+                        .zip(self.all_messages.iter())
+                        .any(|(a, b)| a.flags != b.flags);
+                let search_changed = self.message_filter_active()
+                    && self.search_revision != self.data.search_revision();
+                if len_changed || head_changed || flags_changed || search_changed {
+                    // `apply_message_filter` keeps selection by id (or near prev idx).
+                    self.all_messages = new_msgs;
+                    if self.search_due.is_none() {
+                        self.apply_message_filter();
+                    }
                 }
             }
         }
@@ -3048,9 +3065,9 @@ impl App {
                 self.sidebar_folder_idx = prev.folders.len() - 1;
                 self.schedule_open_selected_folder();
             } else {
-                // Previous account header: load that account's combined corpus.
+                // Previous account header: debounce combined corpus load while skimming.
                 self.sidebar_folder_idx = 0;
-                self.refresh_messages();
+                self.schedule_open_selected_folder();
             }
             return;
         }
@@ -3059,7 +3076,7 @@ impl App {
             self.schedule_open_selected_folder();
         } else {
             self.sidebar_on_account = true;
-            self.refresh_messages();
+            self.schedule_open_selected_folder();
         }
     }
 
@@ -3083,7 +3100,7 @@ impl App {
                 self.sidebar_account_idx += 1;
                 self.sidebar_on_account = true;
                 self.sidebar_folder_idx = 0;
-                self.refresh_messages();
+                self.schedule_open_selected_folder();
             }
             return;
         }
@@ -3099,7 +3116,7 @@ impl App {
             self.sidebar_account_idx += 1;
             self.sidebar_on_account = true;
             self.sidebar_folder_idx = 0;
-            self.refresh_messages();
+            self.schedule_open_selected_folder();
         }
     }
 
@@ -4739,12 +4756,15 @@ mod search_list_filter_tests {
         a.refresh_messages();
         let folder_len = a.messages.len();
 
-        // When: sidebar moves up onto the account header
+        // When: sidebar moves up onto the account header and settles
         a.focus = Focus::Sidebar;
         a.dispatch(KeyAction::Up);
-
-        // Then: corpus is account-wide immediately (includes Sent)
         assert!(a.sidebar_on_account);
+        for _ in 0..=FOLDER_OPEN_DEBOUNCE_TICKS {
+            a.tick();
+        }
+
+        // Then: corpus is account-wide (includes Sent)
         assert!(a.messages.len() > folder_len);
         assert!(a
             .messages

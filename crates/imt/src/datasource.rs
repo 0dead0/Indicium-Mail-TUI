@@ -180,12 +180,27 @@ impl DataSource for SyncDataSource {
         })
     }
 
+    fn folder_unread_count(&self, folder: FolderId) -> Option<u32> {
+        self.snapshot.read(|s| {
+            let msgs = s.messages_by_folder.get(&folder)?;
+            if msgs.is_empty() {
+                None
+            } else {
+                Some(msgs.iter().filter(|m| m.is_unread()).count() as u32)
+            }
+        })
+    }
+
     fn message_body(&self, message: MessageId) -> Option<MessageBody> {
         self.snapshot.get_body(message)
     }
 
     fn search_revision(&self) -> u64 {
         self.snapshot.read(|s| s.search_revision)
+    }
+
+    fn snapshot_revision(&self) -> u64 {
+        self.snapshot.read(|s| s.revision)
     }
 
     fn stored_search_body(&self, message: MessageId) -> Option<MessageBody> {

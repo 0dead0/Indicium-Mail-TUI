@@ -9,8 +9,15 @@ use ratatui::Frame;
 use crate::theme;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const BUILD_COMMIT: &str = env!("IMT_BUILD_COMMIT");
+const BUILD_PROFILE: &str = env!("IMT_BUILD_PROFILE");
+const BUILD_TIME: &str = env!("IMT_BUILD_TIME");
 const GITHUB: &str = "https://github.com/a2-stuff/Indicium-Mail-TUI";
 const TWITTER: &str = "https://x.com/not_jarod";
+
+fn build_label() -> String {
+    format!("{BUILD_COMMIT} · {BUILD_PROFILE} · {BUILD_TIME}")
+}
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let v = Layout::vertical([
@@ -29,7 +36,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 pub fn render(f: &mut Frame, area: Rect) {
-    let modal = centered(area, 62, 16);
+    let modal = centered(area, 62, 17);
     f.render_widget(Clear, modal);
 
     let block = Block::default()
@@ -52,6 +59,10 @@ pub fn render(f: &mut Frame, area: Rect) {
         Line::from(vec![
             Span::styled("  Indicium Mail TUI", theme::accent().add_modifier(Modifier::BOLD)),
             Span::styled(format!("  v{}", VERSION), theme::muted()),
+        ]),
+        Line::from(vec![
+            Span::styled("  Build    ", theme::muted()),
+            Span::styled(build_label(), theme::normal()),
         ]),
         Line::from(""),
         Line::from(Span::styled(
@@ -93,4 +104,34 @@ pub fn render(f: &mut Frame, area: Rect) {
     ))
     .alignment(Alignment::Center);
     f.render_widget(footer, rows[1]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn info_modal_displays_build_commit_profile_and_timestamp() {
+        // Given: a terminal frame large enough for the About modal
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // When: rendering the Info modal
+        terminal.draw(|f| render(f, f.area())).unwrap();
+
+        // Then: the rendered buffer includes the Build line with commit, profile, and timestamp
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("Build"), "expected Build label in Info modal");
+        assert!(text.contains(BUILD_COMMIT), "expected commit hash in Info modal");
+        assert!(text.contains(BUILD_PROFILE), "expected build profile in Info modal");
+        assert!(text.contains(BUILD_TIME), "expected build timestamp in Info modal");
+    }
 }

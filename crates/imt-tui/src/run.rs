@@ -1,6 +1,6 @@
 //! Terminal lifecycle and main event loop.
 
-use std::io::{stdout, Stdout};
+use std::io::{stdout, BufWriter, Stdout};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, supports_keyboard_enhancement, EnterAlternateScreen,
     LeaveAlternateScreen,
 };
-use futures::{FutureExt, Stream, StreamExt};
+use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -61,9 +61,6 @@ pub async fn run<D: DataSource + 'static>(data: D) -> anyhow::Result<()> {
     run_with(data, crate::settings::Settings::default(), std::sync::Arc::new(|_| {})).await
 }
 
-/// Maximum immediately queued terminal events coalesced before redrawing.
-const MAX_COALESCED_EVENTS: usize = 64;
-
 fn handle_terminal_event(app: &mut App, event: Event) {
     match event {
         Event::Key(key) => {
@@ -78,27 +75,6 @@ fn handle_terminal_event(app: &mut App, event: Event) {
     }
 }
 
-/// Apply `first` and drain any immediately ready events from `events` before the next draw.
-/// Returns `Ok(false)` when the event stream ends.
-fn handle_event_batch<S>(app: &mut App, first: Event, events: &mut S) -> anyhow::Result<bool>
-where
-    S: Stream<Item = std::io::Result<Event>> + Unpin,
-{
-    handle_terminal_event(app, first);
-    for _ in 0..MAX_COALESCED_EVENTS {
-        if app.should_quit {
-            return Ok(true);
-        }
-        match events.next().now_or_never() {
-            Some(Some(Ok(ev))) => handle_terminal_event(app, ev),
-            Some(Some(Err(e))) => return Err(e.into()),
-            Some(None) => return Ok(false),
-            None => break,
-        }
-    }
-    Ok(true)
-}
-
 /// Run the TUI with initial settings and a persistence callback.
 pub async fn run_with<D: DataSource + 'static>(
     data: D,
@@ -106,8 +82,10 @@ pub async fn run_with<D: DataSource + 'static>(
     on_settings_changed: std::sync::Arc<dyn Fn(&crate::settings::Settings) + Send + Sync>,
 ) -> anyhow::Result<()> {
     let _guard = TerminalGuard::new()?;
-    let backend = CrosstermBackend::new(stdout());
-    let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
+    // Buffer the entire frame so ratatui flushes in a single write syscall instead
+    // of many small writes over WSL/ConPTY.
+    let backend = CrosstermBackend::new(BufWriter::with_capacity(64 * 1024, stdout()));
+    let mut terminal: Terminal<CrosstermBackend<BufWriter<Stdout>>> = Terminal::new(backend)?;
 
     let data_arc: Arc<dyn DataSource> = Arc::new(data);
     let mut app = App::new(data_arc);
@@ -125,11 +103,7 @@ pub async fn run_with<D: DataSource + 'static>(
         tokio::select! {
             maybe_event = events.next() => {
                 match maybe_event {
-                    Some(Ok(ev)) => {
-                        if !handle_event_batch(&mut app, ev, &mut events)? {
-                            break;
-                        }
-                    }
+                    Some(Ok(ev)) => handle_terminal_event(&mut app, ev),
                     Some(Err(e)) => return Err(e.into()),
                     None => break,
                 }
@@ -146,6 +120,7 @@ pub async fn run_with<D: DataSource + 'static>(
             } => {
                 app.poll_deadlines();
             }
+            _ = app.wait_for_html_render() => {}
         }
     }
     Ok(())
@@ -155,16 +130,7 @@ pub async fn run_with<D: DataSource + 'static>(
 mod tests {
     use super::*;
     use crate::data::InMemoryDataSource;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use futures::stream;
-
-    fn key_down_event() -> std::io::Result<Event> {
-        Ok(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)))
-    }
-
-    fn key_quit_event() -> std::io::Result<Event> {
-        Ok(Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)))
-    }
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     fn given_app_on_message_list() -> App {
         let mut app = App::new(Arc::new(InMemoryDataSource::sample()));
@@ -173,31 +139,21 @@ mod tests {
     }
 
     #[test]
-    fn coalescing_drains_queued_events_before_drawing() {
-        // Verifies that immediately queued key events are drained and applied in a single
-        // batch before returning to draw, and stops immediately if quit is requested.
+    fn key_release_events_are_ignored_while_press_moves_by_one() {
+        // Verifies that each key press advances selection by one row and key release
+        // events do not double-step navigation.
         let mut app = given_app_on_message_list();
-        let mut queued = stream::iter(vec![
-            key_down_event(),
-            key_down_event(),
-            key_down_event(),
-            key_down_event(),
-        ])
-        .chain(stream::pending());
 
-        // When: handling a first Down event followed by 4 queued Down events
-        let cont = handle_event_batch(&mut app, key_down_event().unwrap(), &mut queued).unwrap();
+        // When: handling a Down press followed by a Down release
+        handle_terminal_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+        );
+        let mut release = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        handle_terminal_event(&mut app, Event::Key(release));
 
-        // Then: all 5 Down events were coalesced in one batch
-        assert!(cont);
-        assert_eq!(app.message_idx, 5);
-
-        // When: a Quit event is followed by another Down event in the queue
-        let mut quit_batch = stream::iter(vec![key_down_event()]).chain(stream::pending());
-        let _ = handle_event_batch(&mut app, key_quit_event().unwrap(), &mut quit_batch).unwrap();
-
-        // Then: draining stops on quit without applying the trailing Down
-        assert!(app.should_quit);
-        assert_eq!(app.message_idx, 5);
+        // Then: selection advanced by exactly one row
+        assert_eq!(app.message_idx, 1);
     }
 }

@@ -18,6 +18,9 @@ pub const MESSAGE_PAGE_SIZE: u32 = 500;
 /// Read-only snapshot of mail state, shared with the TUI.
 #[derive(Default)]
 pub struct SnapshotInner {
+    /// Monotonic revision bumped on every snapshot write so the TUI tick can skip
+    /// redundant account/folder/message cloning when nothing changed.
+    pub revision: u64,
     pub accounts: Vec<Account>,
     pub folders_by_account: HashMap<AccountId, Vec<Folder>>,
     /// Moves and flag writes can affect search hits outside the loaded window.
@@ -87,7 +90,10 @@ impl Snapshot {
 
     /// Write with a closure.
     pub fn write<R>(&self, f: impl FnOnce(&mut SnapshotInner) -> R) -> R {
-        f(&mut *self.inner.write().unwrap())
+        let mut guard = self.inner.write().unwrap();
+        let res = f(&mut *guard);
+        guard.revision = guard.revision.wrapping_add(1).max(1);
+        res
     }
 
     /// Set the status line text.

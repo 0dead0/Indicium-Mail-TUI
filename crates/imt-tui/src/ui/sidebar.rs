@@ -53,14 +53,13 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
 
         if av.expanded {
             for folder in av.folders.iter() {
-                let loaded = app.data.messages(folder.id);
                 // Use live count when messages have been loaded into the snapshot.
                 // Only fall back to the server-reported count when the snapshot
                 // has no data for this folder yet (first startup before sync).
-                let unread = if !loaded.is_empty() || folder.message_count == 0 {
-                    loaded.iter().filter(|m| m.is_unread()).count() as u32
-                } else {
-                    folder.unread_count
+                let unread = match app.data.folder_unread_count(folder.id) {
+                    Some(count) => count,
+                    None if folder.message_count == 0 => 0,
+                    None => folder.unread_count,
                 };
                 let mut spans: Vec<Span> = Vec::new();
                 spans.push(Span::raw("    "));
