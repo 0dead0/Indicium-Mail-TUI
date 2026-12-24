@@ -9,22 +9,22 @@ use std::collections::HashSet;
 
 use imt_core::{Message, MessageId};
 
-/// The Message-ID-ish keys that tie a message into a conversation.
-fn keys(m: &Message) -> Vec<String> {
+/// Borrowed Message-ID-ish keys that tie a message into a conversation.
+fn key_refs(m: &Message) -> Vec<&str> {
     let mut v = Vec::new();
     if let Some(id) = &m.headers.rfc_message_id {
         if !id.is_empty() {
-            v.push(id.clone());
+            v.push(id.as_str());
         }
     }
     if let Some(ir) = &m.headers.in_reply_to {
         if !ir.is_empty() {
-            v.push(ir.clone());
+            v.push(ir.as_str());
         }
     }
     for r in &m.headers.references {
         if !r.is_empty() {
-            v.push(r.clone());
+            v.push(r.as_str());
         }
     }
     v
@@ -52,27 +52,34 @@ pub fn normalize_subject(s: &str) -> String {
     t.trim().to_ascii_lowercase()
 }
 
-/// Collect the conversation that `target_id` belongs to from `all` messages,
-/// sorted oldest-first. Returns at least the target (if present).
-pub fn collect_thread(all: &[Message], target_id: MessageId) -> Vec<Message> {
-    let target = match all.iter().find(|m| m.id == target_id) {
+/// Collect references to the messages in `target_id`'s conversation, sorted oldest-first,
+/// without cloning any `Message` structs or header strings.
+pub fn collect_thread_refs<'a>(
+    all: impl IntoIterator<Item = &'a Message>,
+    target_id: MessageId,
+) -> Vec<&'a Message> {
+    let all_refs: Vec<&'a Message> = all.into_iter().collect();
+    let target = match all_refs.iter().copied().find(|m| m.id == target_id) {
         Some(t) => t,
         None => return Vec::new(),
     };
     let account = target.account_id;
-    let pool: Vec<&Message> = all.iter().filter(|m| m.account_id == account).collect();
+    let pool: Vec<&'a Message> = all_refs
+        .into_iter()
+        .filter(|m| m.account_id == account)
+        .collect();
 
     // Grow the set of messages reachable through shared header keys.
     let mut in_thread: HashSet<MessageId> = HashSet::new();
     in_thread.insert(target.id);
-    let mut keyset: HashSet<String> = keys(target).into_iter().collect();
+    let mut keyset: HashSet<&'a str> = key_refs(target).into_iter().collect();
     loop {
         let mut added = false;
         for m in &pool {
             if in_thread.contains(&m.id) {
                 continue;
             }
-            let mk = keys(m);
+            let mk = key_refs(m);
             if mk.iter().any(|k| keyset.contains(k)) {
                 in_thread.insert(m.id);
                 keyset.extend(mk);
@@ -85,10 +92,9 @@ pub fn collect_thread(all: &[Message], target_id: MessageId) -> Vec<Message> {
     }
 
     let mut seen: HashSet<MessageId> = HashSet::new();
-    let mut result: Vec<Message> = pool
-        .iter()
+    let mut result: Vec<&'a Message> = pool
+        .into_iter()
         .filter(|m| in_thread.contains(&m.id) && seen.insert(m.id))
-        .map(|m| (*m).clone())
         .collect();
 
     // NOTE: grouping is by RFC 822 references only (Message-ID / In-Reply-To /
@@ -98,6 +104,23 @@ pub fn collect_thread(all: &[Message], target_id: MessageId) -> Vec<Message> {
 
     result.sort_by_key(|m| m.headers.date);
     result
+}
+
+/// Count how many messages belong to `target_id`'s conversation without cloning.
+pub fn count_thread<'a>(
+    all: impl IntoIterator<Item = &'a Message>,
+    target_id: MessageId,
+) -> usize {
+    collect_thread_refs(all, target_id).len()
+}
+
+/// Collect the conversation that `target_id` belongs to from `all` messages,
+/// sorted oldest-first. Returns at least the target (if present).
+pub fn collect_thread(all: &[Message], target_id: MessageId) -> Vec<Message> {
+    collect_thread_refs(all.iter(), target_id)
+        .into_iter()
+        .cloned()
+        .collect()
 }
 
 #[cfg(test)]
@@ -160,5 +183,29 @@ mod tests {
         let all = vec![original, reply];
         let thread = collect_thread(&all, id);
         assert_eq!(thread.len(), 2, "genuine reply should join the thread");
+    }
+
+    #[test]
+    fn count_thread_matches_collect_thread_across_folders() {
+        // Verifies that zero-clone count_thread returns the exact same thread size
+        // as collect_thread for both multi-message conversations and standalone emails.
+        // Given: an original message, a reply in another folder, and an unrelated same-subject message
+        let acc = AccountId::new();
+        let original = msg(acc, headers("Status", Some("<orig@x>"), None));
+        let reply = msg(acc, headers("Re: Status", Some("<reply@x>"), Some("<orig@x>")));
+        let unrelated = msg(acc, headers("Status", Some("<other@y>"), None));
+        let orig_id = original.id;
+        let unrelated_id = unrelated.id;
+        let all = vec![original, reply, unrelated];
+
+        // When: counting thread members via count_thread
+        let thread_cnt = count_thread(all.iter(), orig_id);
+        let standalone_cnt = count_thread(all.iter(), unrelated_id);
+
+        // Then: counts match collect_thread().len()
+        assert_eq!(thread_cnt, collect_thread(&all, orig_id).len());
+        assert_eq!(thread_cnt, 2);
+        assert_eq!(standalone_cnt, collect_thread(&all, unrelated_id).len());
+        assert_eq!(standalone_cnt, 1);
     }
 }
